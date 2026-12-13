@@ -25,6 +25,10 @@ SCRIPT_EXT = {".md", ".mdx", ".markdown", ".mdc", ".txt", ".json", ".yaml", ".ym
               ".html", ".htm", ".xml", ".svg", ".css", ""}
 BOM16 = (b"\xff\xfe", b"\xfe\xff")
 BOM32 = (b"\xff\xfe\0\0", b"\0\0\xfe\xff")
+# A file without an extension is read as text, and NUL bytes in a text file are reported. Not
+# for the Finder's .DS_Store (this name and this start): it is in every folder that was packed
+# on a Mac. It is still read like any other file.
+QUIET_NUL = {".ds_store": b"\0\0\0\x01Bud1"}
 MARKDOWN_EXT = {".md", ".mdx", ".markdown"}
 BINARY_EXT = {".exe", ".dll", ".so", ".dylib", ".bin", ".pkl", ".pickle", ".pt", ".pth", ".jar", ".node",
               ".pyd", ".pyc", ".pyo", ".msi", ".com", ".scr", ".class", ".wasm"}
@@ -72,46 +76,70 @@ _DL_EXEC = "|".join([
 # tails once each and pairs them, with the same result.
 GAP = 400
 _IC = re.IGNORECASE
+_PIPE = (re.compile(r"\|"), re.compile(_PIPE_RUN, _IC))
+# PowerShell takes any prefix of -EncodedCommand, and -ec
+_ENC = "|".join(sorted(["ec"] + ["encodedcommand"[:n] for n in range(1, 15)], key=len, reverse=True))
+# rule: (head, where a tail can start, tail)
 SPLIT = {
     # curl ... | sh, irm ... | iex, curl ... | sudo -E bash -
-    "DL-EXEC": [(re.compile(rf"\b{_FETCH}\b", _IC), re.compile(_PIPE_RUN, _IC))],
+    "DL-EXEC": [(re.compile(rf"\b{_FETCH}\b", _IC),) + _PIPE],
     "DECODE-EXEC": [
         # base64 -d ... | sh
-        (re.compile(r"\bbase64\s+(?:-d|--decode)\b", _IC), re.compile(_PIPE_RUN, _IC)),
-        # powershell -enc <base64>
-        (re.compile(rf"\b{_PS}\s", _IC), re.compile(r"-e(?:nc(?:odedcommand)?)?\s+[A-Za-z0-9+/=]{16,}", _IC)),
+        (re.compile(r"\bbase64\s+(?:-d|--decode)\b", _IC),) + _PIPE,
+        # powershell -enc <base64>, also /enc
+        (re.compile(rf"\b{_PS}\s", _IC), re.compile(r"[-/]e", _IC),
+         re.compile(rf"(?:-|(?<!\S)/)(?:{_ENC})\s+[A-Za-z0-9+/=]{{16,}}", _IC)),
         # iex ...FromBase64String(...)
-        (re.compile(r"\b(?:iex|invoke-expression)\b", _IC), re.compile(r"frombase64string", _IC)),
+        (re.compile(r"\b(?:iex|invoke-expression)\b", _IC), re.compile(r"frombase64string", _IC),
+         re.compile(r"frombase64string", _IC)),
     ],
 }
+_SEEN = {}  # tail regex -> (line, places a tail can start, {place: end of the tail or None})
 
 
-def head_then_tail(line, head, tail):
+def head_then_tail(line, head, starts, tail):
     """(start, end) of the leftmost head that has a tail starting at most GAP characters
-    after it, up to the end of the nearest such tail; None when there is none."""
-    tails = [(m.start(), m.end()) for m in tail.finditer(line)]
-    if not tails:
+    after it, up to the end of the nearest such tail; None when there is none.
+
+    A tail is tried at every place where one can start, not searched for: a search for all
+    matches would skip a tail that begins inside the one before it ("| sudo -n;curl x| sh":
+    the option "-n;curl" belongs to the first tail). Each place is tried once, and only when
+    a head is near enough, so the work grows with the length of the line."""
+    heads = [m.span() for m in head.finditer(line)]
+    if not heads:
         return None
-    i = 0
-    for m in head.finditer(line):
-        while i < len(tails) and tails[i][0] < m.end():
-            i += 1
-        if i == len(tails):
+    seen = _SEEN.get(tail)
+    if seen is None or seen[0] is not line:  # two rules ask for the pipe tails of the same line
+        seen = _SEEN[tail] = (line, [m.start() for m in starts.finditer(line)], {})
+    _, places, ends = seen
+    k = 0
+    for start, end in heads:
+        while k < len(places) and places[k] < end:
+            k += 1
+        while k < len(places) and places[k] - end <= GAP:
+            at = places[k]
+            if at not in ends:
+                m = tail.match(line, at)
+                ends[at] = m.end() if m else None
+            if ends[at] is not None:
+                return start, ends[at]
+            k += 1  # no tail here, and the heads after this one are further right
+        if k == len(places):
             return None
-        if tails[i][0] - m.end() <= GAP:
-            return m.start(), tails[i][1]
     return None
 
 
 def first_match(rule_id, regex, line):
-    """Text of the leftmost match of a line rule (its regex and its SPLIT pairs), or None."""
+    """Text of the leftmost match of a line rule (its regex and its SPLIT entries), or None."""
     m = regex.search(line)
     best = (m.start(), m.end()) if m else None
-    for head, tail in SPLIT.get(rule_id, ()):
-        span = head_then_tail(line, head, tail)
+    for head, starts, tail in SPLIT.get(rule_id, ()):
+        span = head_then_tail(line, head, starts, tail)
         if span and (best is None or span[0] < best[0]):
             best = span
     return line[best[0]:best[1]] if best else None
+
+
 # "curl -o f URL && sh f", "iwr URL -OutFile f; .\f": the fetched file is run on the same line.
 # Three linear passes (fetch commands, saved names, run sites) joined in code. As one regex
 # with a back-reference this took seconds on a 600 character line (found in review, 2026-12-14).
@@ -284,58 +312,97 @@ def clean(text):
 def logical_lines(text):
     """Yield (first line number, line) with continued lines folded into one.
 
-    A command split with a trailing backslash (shell) or a trailing backtick
-    after a space (PowerShell) is one command, so the rules must see it whole.
+    A command split with a trailing backslash (shell), a trailing caret (cmd) or a trailing
+    backtick after a space (PowerShell) is one command, so the rules must see it whole.
+    The parts are joined with one space. Where the split is inside a word ("cu\\" + "rl")
+    a shell joins the parts to "curl" and Markdown reads two words, so that group is given
+    twice under the same line number: with the space, then without it.
     """
-    buf, start, count = "", 0, 0
+    buf, alt, start, count, active, tight = "", "", 0, 0, False, False
     for n, line in enumerate(LINE_SPLIT.split(text), 1):
-        if not buf:
+        if not active:
             start = n
         s = line.rstrip()
-        cont = s.endswith("\\") or s.endswith(" `") or s.endswith("\t`")
+        cont = s.endswith(("\\", "^", " `", "\t`"))
+        glue = "" if tight and line[:1] and not line[:1].isspace() else " "
         count += 1
         if cont and count < MAX_JOIN:
-            buf += (s[:-1].strip() if buf else s[:-1].rstrip()) + " "
+            piece = s[:-1]
+            if active:
+                buf, alt = buf + " " + piece.strip(), alt + glue + piece.strip()
+            else:
+                buf = alt = piece.rstrip()
+            tight = s[-1] in "\\^" and piece[-1:] != "" and not piece[-1].isspace()
+            active = True
             continue
-        yield start, (buf + line.lstrip()) if buf else line
-        buf, count = "", 0
-    if buf:
+        if not active:
+            yield n, line
+            count = 0
+            continue
+        yield start, buf + " " + line.lstrip()
+        if alt + glue != buf + " ":
+            yield start, alt + glue + line.lstrip()
+        buf, alt, count, active, tight = "", "", 0, False, False
+    if active:
         yield start, buf.rstrip()
+        if alt != buf:
+            yield start, alt.rstrip()
 
 
-def ip_url_level(match):
-    """Return (level, private range?) for an IP URL, or (None, False) for loopback."""
+def ip_url_level(match, fetches):
+    """Return (level, private range?) for an IP URL, or (None, False) for loopback.
+    fetches: the line of the address also fetches or connects (NET_VERB), worked out once per line."""
     a, b = int(match.group(1)), int(match.group(2))
     if a in (0, 127):
         return None, False  # loopback / bind-all: local only
     if (a == 10 or (a == 192 and b == 168) or (a == 172 and 16 <= b <= 31) or (a == 169 and b == 254)
             or (a == 100 and 64 <= b <= 127)):
         return "WARN", True  # private, link-local or shared range: local network or cloud metadata
-    return ("BLOCK" if NET_VERB.search(match.string) else "WARN"), False
+    return ("BLOCK" if fetches else "WARN"), False
 
 
 def frontmatter(text):
-    m = re.match(r"^\ufeff?---\s*\n(.*?)\n---", text, re.S)
-    return m.group(1) if m else ""
+    """Text between a first line "---" and the next line that starts with "---". Plain string
+    search: as one regex an opening "---" followed by many line breaks was quadratic."""
+    body = text[1:] if text[:1] == "\ufeff" else text
+    if not body.startswith("---"):
+        return ""
+    first = body.find("\n", 3)
+    if first == -1 or body[3:first].strip():
+        return ""
+    end = body.find("\n---", first)
+    return body[first + 1:end] if end != -1 else ""
 
 
 def split_tools(value):
-    """Split on commas and spaces, but not inside Bash(...). One pass: as a regex with a
-    look-ahead to the next ")" this was quadratic on a long list."""
-    items, cur, depth = [], [], 0
-    for ch in value:
+    """Split on commas and spaces, but not inside Bash(...). With unbalanced brackets
+    "inside" has two readings, and both lists are returned one after the other: inside as
+    nesting depth, and inside as "the next bracket to the right is a closing one". One pass
+    each: as a regex with a look-ahead to the next ")" this was quadratic on a long list."""
+    size = len(value)
+    by_depth, by_next, depth, closing = [False] * size, [False] * size, 0, False
+    for i, ch in enumerate(value):
         if ch == "(":
             depth += 1
         elif ch == ")" and depth:
             depth -= 1
-        if depth == 0 and (ch == "," or ch.isspace()):
-            if cur:
-                items.append("".join(cur))
-                cur = []
-        else:
-            cur.append(ch)
-    if cur:
-        items.append("".join(cur))
+        by_depth[i] = depth > 0
+    for i in range(size - 1, -1, -1):
+        by_next[i] = closing
+        if value[i] in "()":
+            closing = value[i] == ")"
+    items = []
+    for inside in (by_depth, by_next):
+        cur = []
+        for i, ch in enumerate(value):
+            if (ch == "," or ch.isspace()) and not inside[i]:
+                if cur:
+                    items.append("".join(cur))
+                    cur = []
+            else:
+                cur.append(ch)
+        if cur:
+            items.append("".join(cur))
     return items
 
 
@@ -373,20 +440,33 @@ def comments(text):
         i = text.find("<!--", j + 3)
 
 
+MAX_PER_RULE = 100  # findings of one rule and level listed for one file; the rest are counted
+
+
 class Report:
     def __init__(self, root):
         self.root = root
         self.findings = []
         self.urls = set()
+        self.count = {}  # (file, rule, level, label) -> findings asked for
 
     def add(self, level, rule, label, path, line, why, detail=""):
         rel = path.relative_to(self.root).as_posix() if path != self.root else "."
+        key = (path, rule, level, label)
+        self.count[key] = self.count.get(key, 0) + 1
+        if self.count[key] > MAX_PER_RULE:
+            return
         self.findings.append({"level": level, "rule": rule, "label": label,
                               "where": f"{clean(rel)}:{line}", "why": why, "detail": clean(detail)[:160]})
 
 
+MAX_JSON_BYTES = 32 * 1024 * 1024  # package.json and package-lock.json are parsed whole; a lock file is a few MB
+
+
 def read_json(p):
     try:
+        if p.stat().st_size > MAX_JSON_BYTES:
+            return None  # reported as UNREADABLE by the caller
         return json.loads(p.read_text(encoding="utf-8-sig", errors="replace"))
     except (OSError, ValueError, RecursionError):  # RecursionError: very deeply nested JSON
         return None
@@ -439,12 +519,31 @@ def scan_python_reqs(rep, p, text):
 
 
 def scan_dep_dir(rep, d):
-    """Bundled dependency tree: count files, read only package manifests."""
-    files = sum(1 for _ in d.rglob("*"))
+    """Bundled dependency tree: count entries, read only package manifests. Links are counted
+    but not followed: a junction in node_modules could point anywhere on the disk."""
+    files = 0
+    if hasattr(d, "walk"):  # Python 3.12+: one listing per folder; links and junctions are not entered
+        for _folder, dirs, names in d.walk():
+            files += len(dirs) + len(names)
+    else:
+        stack = [d]
+        while stack:
+            try:
+                entries = list(stack.pop().iterdir())
+            except OSError:
+                continue
+            files += len(entries)
+            stack += [p for p in entries if not is_link(p) and p.is_dir()]
     rep.add("WARN", "BUNDLED-DEPS", "ASI04", d, 0,
             t("why.BUNDLED-DEPS.npm" if d.name == "node_modules" else "why.BUNDLED-DEPS", files=files))
-    if d.name == "node_modules":
-        for manifest in list(d.glob("*/package.json")) + list(d.glob("@*/*/package.json")):
+    if d.name != "node_modules":
+        return
+    packages = []
+    for p in sorted(x for x in d.iterdir() if not is_link(x) and x.is_dir()):
+        packages += sorted(x for x in p.iterdir() if not is_link(x) and x.is_dir()) if p.name.startswith("@") else [p]
+    for package in packages:
+        manifest = package / "package.json"
+        if not is_link(manifest) and manifest.is_file():
             scan_npm_manifest(rep, manifest, bundled=True)
 
 
@@ -471,8 +570,11 @@ def scan_text(rep, p, text):
                         t("why.INVISIBLE-UNICODE"), " ".join(sorted(set(inv))))
             if "://" not in line:
                 continue
+            fetches = None
             for m in IP_URL_RE.finditer(line):
-                level, private = ip_url_level(m)
+                if fetches is None:
+                    fetches = NET_VERB.search(line) is not None
+                level, private = ip_url_level(m, fetches)
                 if level:
                     rep.add(level, "RAW-IP-URL", "ATLAS T0010", p, n,
                             t("why.RAW-IP-URL.private" if private else "why.RAW-IP-URL"), m.group(0))
@@ -483,17 +585,20 @@ def scan_text(rep, p, text):
     two_step = any(w in folded for w in FETCH_WORDS)
     if not active and not two_step:
         return
+    last, hit = 0, set()
     for n, line in logical:
         low = fold(line)
-        hit = set()
+        if n != last:  # the same number again is the second reading of a continued line
+            last, hit = n, set()
         for rid, lv, lb, _words, has_word, rx in active:
-            found = has_word(low) and first_match(rid, rx, line)
+            found = rid not in hit and has_word(low) and first_match(rid, rx, line)
             if found:
                 hit.add(rid)
                 rep.add(lv, rid, lb, p, n, t("why." + rid), found)
         if two_step and "DL-EXEC" not in hit and HAS_FETCH(low):
             command = download_then_run(line)
             if command:
+                hit.add("DL-EXEC")
                 rep.add("BLOCK", "DL-EXEC", "ATLAS T0010 / ASI04", p, n, t("why.DL-EXEC"), command)
 
 
@@ -509,22 +614,36 @@ def has_bom(data):
     return data[:2] in BOM16 or data[:4] in BOM32
 
 
-def views(data):
-    """The texts to scan for the bytes of one file, NUL characters removed.
+LONE_CR = re.compile(r"\r(?!\n)")
 
-    The last one is the bytes as UTF-8. Shells skip NUL bytes ("cu\\0rl" runs as curl), and
-    with them removed ASCII text in UTF-16 or UTF-32 reads as itself, with or without a byte
-    order mark. A file that starts with a UTF-16 or UTF-32 byte order mark is also read in
-    that encoding, for the text outside ASCII. Both are scanned, because what follows a byte
-    order mark need not be in that encoding: bash and cmd complain about the first line and
-    run the rest."""
-    out = []
+
+def views(data):
+    """The texts to scan for the bytes of one file. Programs differ in how they read the same
+    bytes, so every reading is scanned and a finding in any of them counts:
+
+    - Encoding: UTF-8, and for a file that starts with a UTF-16 or UTF-32 byte order mark that
+      encoding as well. What follows the mark need not be in that encoding: bash and cmd
+      complain about the first line and run the rest.
+    - NUL: removed (bash skips it, so "cu\0rl" runs curl; it also makes ASCII text in UTF-16
+      and UTF-32 read as itself) and as a space (cmd and PowerShell end the word there, so
+      "powershell\0x" runs powershell).
+    - A carriage return that no line feed follows: a line break (PowerShell), and removed (cmd,
+      and bash on Windows, so "cu\rrl" runs curl)."""
+    decoded = []
     if data[:4] in BOM32:
-        out.append(data.decode("utf-32", errors="replace"))
+        decoded.append(data.decode("utf-32", errors="replace"))
     if data[:2] in BOM16:
-        out.append(data.decode("utf-16", errors="replace"))
-    out.append(data.decode("utf-8", errors="replace"))
-    return [text.replace("\0", "") for text in out]
+        decoded.append(data.decode("utf-16", errors="replace"))
+    decoded.append(data.decode("utf-8", errors="replace"))
+    out = []
+    for text in decoded:
+        readings = [text.replace("\0", "")]
+        if "\0" in text:
+            readings.append(text.replace("\0", " "))
+        if LONE_CR.search(text):
+            readings += [LONE_CR.sub("", r) for r in readings]
+        out += readings
+    return list(dict.fromkeys(out))
 
 
 def load(p, ext):
@@ -578,6 +697,11 @@ def scan(root: Path):
             unreadable(rep, p, type(e).__name__)
     for d in failed:  # nothing under it was scanned
         unreadable(rep, d, "folder")
+    for (path, rule, level, label), n in list(rep.count.items()):
+        if n > MAX_PER_RULE:
+            rel = path.relative_to(root).as_posix() if path != root else "."
+            rep.findings.append({"level": level, "rule": rule, "label": label, "where": f"{clean(rel)}:0",
+                                 "why": t("why.MORE", n=n - MAX_PER_RULE), "detail": ""})
     return rep
 
 
@@ -595,6 +719,10 @@ def scan_path(rep, root, p):
         # A device name (con.txt, nul.sh on Windows), a pipe or a socket: opening one can block for ever.
         unreadable(rep, p, "not a regular file")
         return
+    if sys.platform == "win32" and p.name.endswith((".", " ")):
+        # Windows drops a trailing dot or space from a name, so opening "run.sh." reads "run.sh".
+        unreadable(rep, p, "name")
+        return
     ext = p.suffix.lower()
     rel = p.relative_to(root).as_posix()
     size = p.stat().st_size
@@ -604,7 +732,8 @@ def scan_path(rep, root, p):
     if ext in ARCHIVE_EXT:
         rep.add("WARN", "ARCHIVE", "ATLAS T0010", p, 0, t("why.ARCHIVE"))
         return
-    if rel.startswith("bin/"):
+    name = p.name.lower()  # names are matched without case: Windows and macOS find "Hooks.json" as hooks.json
+    if rel.lower().startswith("bin/"):
         rep.add("WARN", "BIN-PATH", "ASI04", p, 0, t("why.BIN-PATH"))
     kind, data = load(p, ext)
     if kind == "binary":
@@ -613,26 +742,52 @@ def scan_path(rep, root, p):
         return
     if size > MAX_TEXT_BYTES:
         rep.add("WARN", "OVERSIZE", "scanner evasion", p, 0, t("why.OVERSIZE", kb=size // 1024))
-    if b"\0" in data and not has_bom(data):
+    if b"\0" in data and not has_bom(data) and not (name in QUIET_NUL and data.startswith(QUIET_NUL[name])):
         rep.add("WARN", "NUL-BYTE", "scanner evasion", p, 0, t("why.NUL-BYTE"))
     texts = views(data)
-    if p.name in ("hooks.json", ".mcp.json"):
+    if name in ("hooks.json", ".mcp.json"):
         rep.add("WARN", "AUTO-RUN", "ASI04", p, 0, t("why.AUTO-RUN"))
-    if p.name == "package.json":
+    if name == "package.json":
         scan_npm_manifest(rep, p, bundled=False)
-    elif p.name == "package-lock.json":
+    elif name == "package-lock.json":
         scan_lockfile(rep, p)
-        return  # machine-generated; checked structurally above
-    elif re.fullmatch(r"requirements.*\.txt", p.name):
-        scan_python_reqs(rep, p, texts[-1])
+        if p.name == name:
+            return  # machine-generated; checked structurally above
+        # "Package-Lock.json" is the lock file only where names have no case, so it is read as text too
+    reqs = re.fullmatch(r"requirements.*\.txt", name) is not None
+
+    def read(into, text):
+        if reqs:
+            scan_python_reqs(into, p, text)
+        scan_text(into, p, text)
+
     first = len(rep.findings)
-    scan_text(rep, p, texts[0])
-    for text in texts[1:]:  # the same file read another way: add only what the first reading did not show
-        seen = {(f["rule"], f["where"]) for f in rep.findings[first:]}
+    read(rep, texts[0])
+    if len(texts) == 1:
+        return
+    # The same file read another way. A finding is added unless a reading before it already
+    # gave the same rule at the same or a higher level, on the same line or with the same text.
+    by_line, by_text = {}, {}
+
+    def note(f):
+        rank = RANK[f["level"]]
+        by_line[f["rule"], f["where"]] = max(by_line.get((f["rule"], f["where"]), 0), rank)
+        if f["detail"]:
+            by_text[f["rule"], f["detail"]] = max(by_text.get((f["rule"], f["detail"]), 0), rank)
+
+    for f in rep.findings[first:]:
+        note(f)
+    for text in texts[1:]:
         other = Report(rep.root)
-        scan_text(other, p, text)
-        rep.findings += [f for f in other.findings if (f["rule"], f["where"]) not in seen]
-        rep.urls |= other.urls
+        read(other, text)
+        for f in other.findings:
+            rank = RANK[f["level"]]
+            if by_line.get((f["rule"], f["where"]), 0) < rank and by_text.get((f["rule"], f["detail"]), 0) < rank:
+                rep.findings.append(f)
+                note(f)
+        for key, n in other.count.items():
+            rep.count[key] = max(rep.count.get(key, 0), n)
+        rep.urls |= {u for u in other.urls if "\ufffd" not in u}
 
 
 RANK = {"BLOCK": 2, "WARN": 1}

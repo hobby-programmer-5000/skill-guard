@@ -105,8 +105,12 @@ STRINGS = {
     "why.AUTO-RUN": {
         "en": "Hook and MCP server commands run automatically with the user's full permissions. Read the command yourself",
         "ko": "훅·MCP 서버 명령은 사용자 권한 전체로 자동 실행된다. 명령을 직접 확인할 것"},
-    "why.NUL-BYTE": {"en": "Text file that holds NUL bytes (a shell skips them, so they can split a word a rule looks for; read with them removed)",
-                     "ko": "NUL 바이트가 든 텍스트 파일(셸은 건너뛰므로 규칙이 찾는 단어를 쪼갤 수 있다. NUL을 빼고 읽었다)"},
+    "why.NUL-BYTE": {
+        "en": "Text file that holds NUL bytes (bash skips them and cmd ends the word there, so they can hide a word "
+              "from a rule; read both ways)",
+        "ko": "NUL 바이트가 든 텍스트 파일(bash는 건너뛰고 cmd는 거기서 단어를 끊으므로 규칙이 찾는 단어를 숨길 수 있다. 두 가지로 읽었다)"},
+    "why.MORE": {"en": "{n} more findings of this rule in this file are not listed",
+                 "ko": "이 파일에서 같은 규칙의 신호 {n}개를 더 찾았지만 목록에서 줄였다"},
     "why.UNREADABLE": {"en": "Could not be read or parsed, so it was not checked",
                        "ko": "읽거나 해석하지 못해 검사하지 못했다"},
     # ---- skill_guard: command line ----
