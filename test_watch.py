@@ -221,6 +221,21 @@ class WatchTest(unittest.TestCase):
         code, changes = self.check()
         self.assertIn(t("w.partial", a=25, r=0, m=0), changes[0]["details"])
 
+    @unittest.skipUnless(os.name == "nt", "device names are a Windows matter")
+    def test_device_name_is_recorded_without_opening_it(self):
+        # found in review 2026-12-14: reading "con.zzz" never returns, and watch runs at session start
+        with tempfile.TemporaryDirectory() as tmp:
+            odd = "\\\\?\\" + str(Path(tmp).resolve() / "con.zzz")
+            with open(odd, "wb") as f:
+                f.write(b"x")
+            try:
+                (Path(tmp) / "a.txt").write_text("x", encoding="utf-8")
+                manifest = watch.tree_manifest(Path(tmp))
+            finally:
+                os.remove(odd)
+        self.assertEqual(manifest["con.zzz"], "special")
+        self.assertEqual(len(manifest["a.txt"]), 64)
+
     def test_odd_file_names_do_not_break_saving_or_output(self):
         try:
             w(self.home / ".claude/skills/notes/a\udc80b.md", "x\n")

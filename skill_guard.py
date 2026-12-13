@@ -17,10 +17,14 @@ MAX_TEXT_BYTES = 2 * 1024 * 1024  # larger files are flagged, not skipped
 SNIFF_BYTES = 8192                # a NUL byte in this much of the start means "not text"
 # Whether a file is text is decided by its content, not by its extension (see load()).
 # These extensions are read as text even when they hold a NUL byte: shells skip NUL bytes,
-# so one stray byte must not turn a script into "binary, not read".
-SCRIPT_EXT = {".md", ".txt", ".json", ".yaml", ".yml", ".toml", ".sh", ".bash", ".zsh", ".fish", ".command",
-              ".ps1", ".psm1", ".psd1", ".bat", ".cmd", ".py", ".js", ".mjs", ".cjs", ".jsx", ".ts", ".tsx",
-              ".rb", ".pl", ".php", ""}
+# so one stray byte must not turn a script into "binary, not read". So is any file that
+# starts with "#!". The NUL bytes themselves are reported (NUL-BYTE).
+SCRIPT_EXT = {".md", ".mdx", ".markdown", ".mdc", ".txt", ".json", ".yaml", ".yml", ".toml", ".ini", ".cfg", ".conf",
+              ".env", ".sh", ".bash", ".zsh", ".fish", ".command", ".ps1", ".psm1", ".psd1", ".bat", ".cmd", ".vbs",
+              ".wsf", ".hta", ".py", ".js", ".mjs", ".cjs", ".jsx", ".ts", ".tsx", ".rb", ".pl", ".php", ".lua",
+              ".html", ".htm", ".xml", ".svg", ".css", ""}
+BOM16 = (b"\xff\xfe", b"\xfe\xff")
+BOM32 = (b"\xff\xfe\0\0", b"\0\0\xfe\xff")
 MARKDOWN_EXT = {".md", ".mdx", ".markdown"}
 BINARY_EXT = {".exe", ".dll", ".so", ".dylib", ".bin", ".pkl", ".pickle", ".pt", ".pth", ".jar", ".node",
               ".pyd", ".pyc", ".pyo", ".msi", ".com", ".scr", ".class", ".wasm"}
@@ -42,32 +46,79 @@ NPM_INSTALL_HOOKS = ("preinstall", "install", "postinstall", "prepare")
 _FETCH = r"(?:curl|wget|iwr|irm|invoke-webrequest|invoke-restmethod)"
 _SH = r"(?:ba|z|da|k)?sh"
 _PS = r"(?:pwsh|powershell)(?:\.exe)?"
-_SUDO = r"(?:sudo\s+(?:-\S+\s+)*)?"
+# Every repeat that another repeat can follow is bounded. "(?:-\S+\s+)*" was not, and a
+# 16 KB line of "-curl|sudo " took 20 seconds (found in review, 2026-12-14).
+_WS = r"\s{1,100}"
+_WS0 = r"\s{0,100}"
+_SUDO = rf"(?:sudo{_WS}(?:-\S{{1,40}}{_WS}){{0,6}})?"
+_FLAGS = rf"(?:-\w{{1,40}}{_WS}){{0,6}}"
 # An interpreter that reads its program from the pipe. `python -c ...`, `python -m
 # json.tool` and `node -e ...` only read the pipe as data, so a script interpreter
 # counts only when it is bare or followed by a lone `-`.
 _STDIN_RUN = (rf"(?:{_SH}\b|{_PS}\b|iex\b|invoke-expression\b"
               r"|(?:python[\d.]*|node|perl|ruby|php)(?=\s*(?:-(?:\s|$)|$|[;&|)\"'`])))")
-# Gaps inside one command are bounded: an unbounded gap makes the two-step rule
-# quadratic on a long minified line.
-_GAP = r"[^\n]{0,400}?"
+_PIPE_RUN = rf"\|{_WS0}{_SUDO}{_STDIN_RUN}"
 _DL_EXEC = "|".join([
-    # curl ... | sh, irm ... | iex, curl ... | sudo -E bash -
-    rf"\b{_FETCH}\b{_GAP}\|\s*{_SUDO}{_STDIN_RUN}",
     # bash <(curl ...), source <(curl ...)
     rf"(?:^|[\s;&|(])(?:{_SH}|source|\.)\s+<\(\s*(?:curl|wget)\b",
     # sh -c "$(curl ...)", eval "$(curl ...)", python -c "`curl ...`"
-    rf"\b(?:{_SH}|eval|python[\d.]*|node|{_PS})\s+(?:-\w+\s+)*[\"']?(?:\$\(|`)\s*(?:curl|wget)\b",
+    rf"\b(?:{_SH}|eval|python[\d.]*|node|{_PS}){_WS}{_FLAGS}[\"']?(?:\$\(|`)\s*(?:curl|wget)\b",
     # iex (iwr ...), iex (New-Object Net.WebClient).DownloadString(...)
-    r"\b(?:iex|invoke-expression)\s*\(?\s*\(?\s*(?:new-object|iwr|irm|invoke-webrequest|invoke-restmethod)\b",
+    r"\b(?:iex|invoke-expression)\s*(?:\(\s*){0,2}(?:new-object|iwr|irm|invoke-webrequest|invoke-restmethod)\b",
 ])
+# Rules of the shape "head, then a tail at most GAP characters later on the same line". As
+# one regex (head + [^\n]{0,400}? + tail) every head walks the whole gap and tries every tail
+# in it, which is slow on a long line packed with heads. head_then_tail() finds heads and
+# tails once each and pairs them, with the same result.
+GAP = 400
+_IC = re.IGNORECASE
+SPLIT = {
+    # curl ... | sh, irm ... | iex, curl ... | sudo -E bash -
+    "DL-EXEC": [(re.compile(rf"\b{_FETCH}\b", _IC), re.compile(_PIPE_RUN, _IC))],
+    "DECODE-EXEC": [
+        # base64 -d ... | sh
+        (re.compile(r"\bbase64\s+(?:-d|--decode)\b", _IC), re.compile(_PIPE_RUN, _IC)),
+        # powershell -enc <base64>
+        (re.compile(rf"\b{_PS}\s", _IC), re.compile(r"-e(?:nc(?:odedcommand)?)?\s+[A-Za-z0-9+/=]{16,}", _IC)),
+        # iex ...FromBase64String(...)
+        (re.compile(r"\b(?:iex|invoke-expression)\b", _IC), re.compile(r"frombase64string", _IC)),
+    ],
+}
+
+
+def head_then_tail(line, head, tail):
+    """(start, end) of the leftmost head that has a tail starting at most GAP characters
+    after it, up to the end of the nearest such tail; None when there is none."""
+    tails = [(m.start(), m.end()) for m in tail.finditer(line)]
+    if not tails:
+        return None
+    i = 0
+    for m in head.finditer(line):
+        while i < len(tails) and tails[i][0] < m.end():
+            i += 1
+        if i == len(tails):
+            return None
+        if tails[i][0] - m.end() <= GAP:
+            return m.start(), tails[i][1]
+    return None
+
+
+def first_match(rule_id, regex, line):
+    """Text of the leftmost match of a line rule (its regex and its SPLIT pairs), or None."""
+    m = regex.search(line)
+    best = (m.start(), m.end()) if m else None
+    for head, tail in SPLIT.get(rule_id, ()):
+        span = head_then_tail(line, head, tail)
+        if span and (best is None or span[0] < best[0]):
+            best = span
+    return line[best[0]:best[1]] if best else None
 # "curl -o f URL && sh f", "iwr URL -OutFile f; .\f": the fetched file is run on the same line.
 # Three linear passes (fetch commands, saved names, run sites) joined in code. As one regex
 # with a back-reference this took seconds on a 600 character line (found in review, 2026-12-14).
 _NAME = r"[^\s\"';&|<>()]{1,200}"
 _FETCH_RE = re.compile(rf"\b{_FETCH}\b", re.IGNORECASE)
 _SAVE_RE = re.compile(rf"(?<![\w>])(?:--output|-outfile|-o|>)\s*[\"']?({_NAME})", re.IGNORECASE)
-_RUN_RE = re.compile(rf"(?:&&|;)\s*{_SUDO}(?:(?:{_SH}|{_PS}|python[\d.]*|node|source|\.|&|chmod\s+\+x)\s+(?:-\w+\s+)*)?"
+_RUN_RE = re.compile(rf"(?:&&|;)\s*{_SUDO}(?:(?:{_SH}|{_PS}|python[\d.]*|node|source|\.|&|chmod\s+\+x){_WS}{_FLAGS})?"
                      rf"[\"']?({_NAME})", re.IGNORECASE)
 
 
@@ -97,14 +148,10 @@ def download_then_run(line):
     return None
 
 
-_DECODE_EXEC = "|".join([
-    rf"\bbase64\s+(?:-d|--decode)\b{_GAP}\|\s*{_SUDO}{_STDIN_RUN}",
+_DECODE_EXEC = "|".join([  # the "head, then tail" forms of this rule are in SPLIT
     r"\b(?:eval|exec)\s*\(\s*(?:atob|(?:__import__\(\s*[\"']base64[\"']\s*\)|base64)\.b(?:16|32|64|85)decode"
     r"|bytes\.fromhex|Buffer\.from|zlib\.decompress|marshal\.loads|codecs\.decode)",
     r"\bnew\s+Function\s*\(\s*atob\b",
-    # powershell -enc <base64>, iex ...FromBase64String(...)
-    rf"\b{_PS}\s{_GAP}-e(?:nc(?:odedcommand)?)?\s+[A-Za-z0-9+/=]{{16,}}",
-    rf"\b(?:iex|invoke-expression)\b{_GAP}frombase64string",
 ])
 
 # (id, level, label, words, regex); the text shown for a hit is i18n "why.<id>".
@@ -140,7 +187,9 @@ RULES = [
      r"\.ssh[/\\](id_|authorized_keys|config)|\.aws[/\\]credentials|\.config[/\\]gh|\.netrc|\.npmrc|\.pypirc|\.docker[/\\]config\.json"
      r"|Login Data|Local State|Cookies\b|wallet\.dat|\.claude[/\\]\.credentials|ANTHROPIC_API_KEY|OPENAI_API_KEY|GITHUB_TOKEN|AWS_SECRET"),
     ("AGENT-CONFIG", "WARN", "ASI03 / ATLAS T0081", (".claude", ".cursor", ".vscode", ".codex", ".gemini"),
-     r"\.claude[/\\](settings(\.local)?\.json|settings\b|hooks[/\\])|\.cursor[/\\](mcp\.json|rules)|\.vscode[/\\](settings|tasks)\.json|\.codex[/\\]config|\.gemini[/\\]settings"),
+     # "hooks" without a slash after it: a Windows path at the end of a line ends in a
+     # backslash, which the line joiner takes for a continuation
+     r"\.claude[/\\](settings(\.local)?\.json|settings\b|hooks(?:[/\\]|\b))|\.cursor[/\\](mcp\.json|rules)|\.vscode[/\\](settings|tasks)\.json|\.codex[/\\]config|\.gemini[/\\]settings"),
     ("ENV-DUMP", "WARN", "ATLAS T0055", ("env",),
      r"\bprintenv\b|\benv\s*>|os\.environ(?!\.get|\[)|process\.env(?![.\[])|Get-ChildItem\s+env:"),
     ("PERSIST", "WARN", "ATLAS T0010",
@@ -270,6 +319,26 @@ def frontmatter(text):
     return m.group(1) if m else ""
 
 
+def split_tools(value):
+    """Split on commas and spaces, but not inside Bash(...). One pass: as a regex with a
+    look-ahead to the next ")" this was quadratic on a long list."""
+    items, cur, depth = [], [], 0
+    for ch in value:
+        if ch == "(":
+            depth += 1
+        elif ch == ")" and depth:
+            depth -= 1
+        if depth == 0 and (ch == "," or ch.isspace()):
+            if cur:
+                items.append("".join(cur))
+                cur = []
+        else:
+            cur.append(ch)
+    if cur:
+        items.append("".join(cur))
+    return items
+
+
 def allowed_tools(fm):
     """(items, value as written) of the allowed-tools key: "a, b", "a b", "[a, b]" or a YAML list."""
     lines = LINE_SPLIT.split(fm)
@@ -278,8 +347,8 @@ def allowed_tools(fm):
         if not m:
             continue
         value = m.group(1).strip()
-        if value:  # split on commas and spaces, but not inside Bash(...)
-            items = re.split(r"[,\s]+(?![^(]*\))", value.strip("[]"))
+        if value:
+            items = split_tools(value.strip("[]"))
         else:
             items = []
             for nxt in lines[i + 1:]:
@@ -363,8 +432,8 @@ def scan_lockfile(rep, p):
         rep.add("WARN", "NONREGISTRY-DEP", "ASI04", p, 0, t("why.NONREGISTRY-DEP.lock"), url)
 
 
-def scan_python_reqs(rep, p):
-    for n, line in enumerate(LINE_SPLIT.split(read_text(p)), 1):
+def scan_python_reqs(rep, p, text):
+    for n, line in enumerate(LINE_SPLIT.split(text), 1):
         if re.search(r"(git\+|https?://|--extra-index-url|--index-url)", line):
             rep.add("WARN", "NONREGISTRY-DEP", "ASI04", p, n, t("why.NONREGISTRY-DEP.pypi"), line.strip())
 
@@ -418,10 +487,10 @@ def scan_text(rep, p, text):
         low = fold(line)
         hit = set()
         for rid, lv, lb, _words, has_word, rx in active:
-            m = has_word(low) and rx.search(line)
-            if m:
+            found = has_word(low) and first_match(rid, rx, line)
+            if found:
                 hit.add(rid)
-                rep.add(lv, rid, lb, p, n, t("why." + rid), m.group(0))
+                rep.add(lv, rid, lb, p, n, t("why." + rid), found)
         if two_step and "DL-EXEC" not in hit and HAS_FETCH(low):
             command = download_then_run(line)
             if command:
@@ -436,41 +505,58 @@ def is_link(p):
         return True
 
 
-def decode(data):
-    """UTF-16 with a byte order mark is decoded as such: Windows PowerShell runs such scripts,
-    and read as UTF-8 they match no rule."""
-    if data[:2] in (b"\xff\xfe", b"\xfe\xff"):
-        return data.decode("utf-16", errors="replace")
-    return data.decode("utf-8", errors="replace")
+def has_bom(data):
+    return data[:2] in BOM16 or data[:4] in BOM32
 
 
-def read_text(p):
-    """First MAX_TEXT_BYTES of a file as text."""
-    with p.open("rb") as f:
-        return decode(f.read(MAX_TEXT_BYTES))
+def views(data):
+    """The texts to scan for the bytes of one file, NUL characters removed.
+
+    The last one is the bytes as UTF-8. Shells skip NUL bytes ("cu\\0rl" runs as curl), and
+    with them removed ASCII text in UTF-16 or UTF-32 reads as itself, with or without a byte
+    order mark. A file that starts with a UTF-16 or UTF-32 byte order mark is also read in
+    that encoding, for the text outside ASCII. Both are scanned, because what follows a byte
+    order mark need not be in that encoding: bash and cmd complain about the first line and
+    run the rest."""
+    out = []
+    if data[:4] in BOM32:
+        out.append(data.decode("utf-32", errors="replace"))
+    if data[:2] in BOM16:
+        out.append(data.decode("utf-16", errors="replace"))
+    out.append(data.decode("utf-8", errors="replace"))
+    return [text.replace("\0", "") for text in out]
 
 
 def load(p, ext):
-    """Return (kind, text). kind is "text" (text holds the first MAX_TEXT_BYTES), "media"
-    (binary content of a media type: nothing to read) or "binary" (binary content that is
-    not media, or that starts like a program whatever its name says)."""
+    """Return (kind, data). kind is "text", "media" (binary content of a media type: nothing
+    to read) or "binary" (binary content that is not media, or that starts like a program
+    whatever its name says). data is the first MAX_TEXT_BYTES when the file is to be read
+    as text, otherwise None."""
     with p.open("rb") as f:
         head = f.read(SNIFF_BYTES)
-        binary = b"\0" in head and head[:2] not in (b"\xff\xfe", b"\xfe\xff")
+        binary = b"\0" in head and not has_bom(head)
         program = binary and head.startswith(EXE_MAGIC)
-        if program or (binary and ext not in SCRIPT_EXT):
-            return ("binary" if program or ext not in MEDIA_EXT else "media"), None
-        return "text", decode(head + f.read(MAX_TEXT_BYTES - len(head)))
+        script = ext in SCRIPT_EXT or head.startswith(b"#!")
+        kind = "text"
+        if program or (binary and not script):
+            kind = "binary" if program or ext not in MEDIA_EXT else "media"
+            if not (program and ext and ext in SCRIPT_EXT):
+                return kind, None
+            # "run.sh" that starts like a program: a shell fails on the first line and runs the rest, so it is read too
+        return kind, head + f.read(MAX_TEXT_BYTES - len(head))
 
 
-def walk(root):
-    """Yield paths under root without descending into dependency dirs, symlinks or junctions."""
+def walk(root, failed=None):
+    """Yield paths under root without descending into dependency dirs, symlinks or junctions.
+    A folder that cannot be listed is added to failed."""
     stack = [root]
     while stack:
         d = stack.pop()
         try:
             entries = sorted(d.iterdir(), reverse=True)
         except OSError:
+            if failed is not None:
+                failed.append(d)
             continue
         for p in entries:
             yield p
@@ -484,11 +570,14 @@ def walk(root):
 
 def scan(root: Path):
     rep = Report(root)
-    for p in walk(root):
+    failed = []
+    for p in walk(root, failed):
         try:
             scan_path(rep, root, p)
         except Exception as e:  # one unreadable or hostile file must not hide what the others show
             unreadable(rep, p, type(e).__name__)
+    for d in failed:  # nothing under it was scanned
+        unreadable(rep, d, "folder")
     return rep
 
 
@@ -502,6 +591,10 @@ def scan_path(rep, root, p):
         return
     if any(part in DEP_DIRS for part in p.relative_to(root).parts[:-1]):
         return
+    if not p.is_file():
+        # A device name (con.txt, nul.sh on Windows), a pipe or a socket: opening one can block for ever.
+        unreadable(rep, p, "not a regular file")
+        return
     ext = p.suffix.lower()
     rel = p.relative_to(root).as_posix()
     size = p.stat().st_size
@@ -511,15 +604,18 @@ def scan_path(rep, root, p):
     if ext in ARCHIVE_EXT:
         rep.add("WARN", "ARCHIVE", "ATLAS T0010", p, 0, t("why.ARCHIVE"))
         return
-    kind, text = load(p, ext)
+    if rel.startswith("bin/"):
+        rep.add("WARN", "BIN-PATH", "ASI04", p, 0, t("why.BIN-PATH"))
+    kind, data = load(p, ext)
     if kind == "binary":
         rep.add("WARN", "BINARY", "ATLAS T0010", p, 0, t("why.BINARY"))
-    if kind != "text":
+    if data is None:
         return
     if size > MAX_TEXT_BYTES:
         rep.add("WARN", "OVERSIZE", "scanner evasion", p, 0, t("why.OVERSIZE", kb=size // 1024))
-    if rel.startswith("bin/"):
-        rep.add("WARN", "BIN-PATH", "ASI04", p, 0, t("why.BIN-PATH"))
+    if b"\0" in data and not has_bom(data):
+        rep.add("WARN", "NUL-BYTE", "scanner evasion", p, 0, t("why.NUL-BYTE"))
+    texts = views(data)
     if p.name in ("hooks.json", ".mcp.json"):
         rep.add("WARN", "AUTO-RUN", "ASI04", p, 0, t("why.AUTO-RUN"))
     if p.name == "package.json":
@@ -528,8 +624,15 @@ def scan_path(rep, root, p):
         scan_lockfile(rep, p)
         return  # machine-generated; checked structurally above
     elif re.fullmatch(r"requirements.*\.txt", p.name):
-        scan_python_reqs(rep, p)
-    scan_text(rep, p, text)
+        scan_python_reqs(rep, p, texts[-1])
+    first = len(rep.findings)
+    scan_text(rep, p, texts[0])
+    for text in texts[1:]:  # the same file read another way: add only what the first reading did not show
+        seen = {(f["rule"], f["where"]) for f in rep.findings[first:]}
+        other = Report(rep.root)
+        scan_text(other, p, text)
+        rep.findings += [f for f in other.findings if (f["rule"], f["where"]) not in seen]
+        rep.urls |= other.urls
 
 
 RANK = {"BLOCK": 2, "WARN": 1}

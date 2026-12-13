@@ -105,6 +105,8 @@ STRINGS = {
     "why.AUTO-RUN": {
         "en": "Hook and MCP server commands run automatically with the user's full permissions. Read the command yourself",
         "ko": "훅·MCP 서버 명령은 사용자 권한 전체로 자동 실행된다. 명령을 직접 확인할 것"},
+    "why.NUL-BYTE": {"en": "Text file that holds NUL bytes (a shell skips them, so they can split a word a rule looks for; read with them removed)",
+                     "ko": "NUL 바이트가 든 텍스트 파일(셸은 건너뛰므로 규칙이 찾는 단어를 쪼갤 수 있다. NUL을 빼고 읽었다)"},
     "why.UNREADABLE": {"en": "Could not be read or parsed, so it was not checked",
                        "ko": "읽거나 해석하지 못해 검사하지 못했다"},
     # ---- skill_guard: command line ----

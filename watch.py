@@ -112,6 +112,8 @@ def tree_manifest(root: Path, skip=()):
                     if is_runtime_marker(rel, p):
                         continue
                     out[rel] = file_sha(p)
+                else:  # device name, pipe, socket: opening one can block for ever
+                    out[rel] = "special"
             except OSError:
                 out[rel] = "unreadable"
     return out
