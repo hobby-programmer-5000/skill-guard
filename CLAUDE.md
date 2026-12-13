@@ -1,17 +1,20 @@
 # skill-guard
 
-Static pre-install scanner for agent skills, plugins and MCP server folders. Read `PROGRESS.md` next.
+Static pre-install scanner for agent skills, plugins and MCP server folders. Read `PROGRESS.md` next if it exists (local working notes, not in the repository).
 
 ## Rules
 - The scanner only reads. It never executes, imports, installs or fetches anything from the target. Keep it that way: no `subprocess`, `importlib`, `exec`, network calls in `skill_guard.py`.
 - Python standard library only. Run the scanner with `python -I`.
+- Text shown to the user lives in `i18n.py` (en, ko), never in the three scripts (the usage text in the module docstrings is English only). Do not branch on message text; use a flag. Do not name a variable `t`: it is the text function.
 - Every rule change needs a test in `test_skill_guard.py`. A false positive found on a real skill becomes a regression test.
 - Judge by content, not by path. Do not exempt folders such as `tests/`: an exemption becomes a hiding place.
 - Rules that cannot tell an instruction from a quotation stay WARN. BLOCK is only for signals that ordinary skills do not contain.
 - Fixtures under `fixtures/` use inert strings only (reserved addresses such as 203.0.113.0/24, `.invalid` domains). No working payloads.
-- `remote_scan.py` is the only file that touches the network, and only through git with credentials, hooks, symlinks, LFS and the `ext::`/`file://` protocols disabled (`file://` only in tests via `allow_file`). Non-git sources (`npm`, `archive`, `command`, direct downloads) are reported as UNSCANNED, never fetched another way.
+- `remote_scan.py` is the only file that touches the network, and only through git with credentials, hooks, symlinks, LFS and the `ext::`/`file://` protocols disabled (`file://` only in tests via `allow_file`). `ssh` addresses are refused: they would use the user's keys. Non-git sources (`npm`, `archive`, `command`, direct downloads) are reported as UNSCANNED, never fetched another way.
 - Scanned copies stay in `~/.skill-guard/scanned/<spec>-<sha12>/` so the install can use the exact scanned copy (plugins get a local marketplace wrapper `sg-<name>`).
 - The hook never downloads. For remote installs it prints the exact `remote_scan.py` command.
 - `watch.py` stores paths, hashes and scan findings only. MCP and settings values are stored as per-field hashes, never as values. It must never block session start.
-- The hook integration lives in `~/.claude/hooks/external-code-guard.js`. It must keep `permissionDecision: 'ask'` whatever the scan says; the scan only adds evidence.
+- The hook integration lives in `~/.claude/hooks/external-code-guard.js` (the author's own setup, not in this repository). It must keep `permissionDecision: 'ask'` whatever the scan says; the scan only adds evidence.
+- Everything read from a target is hostile input: file content, file names, JSON types. A file that cannot be read becomes an `UNREADABLE` finding, a failure of the scan itself exits 70, and neither may look like `PASS` or `WARN`. Text from the target passes through `skill_guard.clean()` before it is printed, and never goes into a command inside double quotes.
+- Regexes run on whole lines of untrusted text: no unbounded gaps, no back-references. A rule that needs two places on a line is written as code (`download_then_run`).
 - `build.bat` runs the tests and the fixture smoke check. Run it before calling a change done.

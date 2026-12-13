@@ -2,13 +2,16 @@
 
 Reads files only. Never executes, imports, or fetches anything from the target.
 Usage: python -I skill_guard.py <folder> [--json]
-Exit code: 0 PASS, 1 WARN, 2 BLOCK, 64 usage error.
+Exit code: 0 PASS, 1 WARN, 2 BLOCK, 64 usage error, 70 the scan itself failed (no verdict).
 PASS means no signal matched. It is not a safety guarantee.
 """
 import json
 import re
 import sys
 from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))  # our own folder only (python -I drops it)
+from i18n import t  # noqa: E402
 
 MAX_TEXT_BYTES = 2 * 1024 * 1024  # larger files are flagged, not skipped
 TEXT_EXT = {".md", ".txt", ".json", ".yaml", ".yml", ".toml", ".sh", ".bash", ".zsh",
@@ -42,10 +45,43 @@ _DL_EXEC = "|".join([
     rf"\b(?:{_SH}|eval|python[\d.]*|node|{_PS})\s+(?:-\w+\s+)*[\"']?(?:\$\(|`)\s*(?:curl|wget)\b",
     # iex (iwr ...), iex (New-Object Net.WebClient).DownloadString(...)
     r"\b(?:iex|invoke-expression)\s*\(?\s*\(?\s*(?:new-object|iwr|irm|invoke-webrequest|invoke-restmethod)\b",
-    # curl -o f URL && sh f, iwr URL -OutFile f; .\f  (same file name on one line)
-    rf"\b{_FETCH}\b{_GAP}(?<!\w)(?:-o|--output|-outfile|>)\s*[\"']?(?P<dl>[^\s\"';&|]{{1,200}})[\"']?{_GAP}(?:&&|;)\s*{_SUDO}"
-    rf"(?:(?:{_SH}|{_PS}|python[\d.]*|node|source|\.|&|chmod\s+\+x)\s+(?:-\w+\s+)*)?[\"']?(?:\.[\\/])?(?P=dl)(?![\w.])",
 ])
+# "curl -o f URL && sh f", "iwr URL -OutFile f; .\f": the fetched file is run on the same line.
+# Three linear passes (fetch commands, saved names, run sites) joined in code. As one regex
+# with a back-reference this took seconds on a 600 character line (found in review, 2026-12-14).
+_NAME = r"[^\s\"';&|<>()]{1,200}"
+_FETCH_RE = re.compile(rf"\b{_FETCH}\b", re.IGNORECASE)
+_SAVE_RE = re.compile(rf"(?<![\w>])(?:--output|-outfile|-o|>)\s*[\"']?({_NAME})", re.IGNORECASE)
+_RUN_RE = re.compile(rf"(?:&&|;)\s*{_SUDO}(?:(?:{_SH}|{_PS}|python[\d.]*|node|source|\.|&|chmod\s+\+x)\s+(?:-\w+\s+)*)?"
+                     rf"[\"']?({_NAME})", re.IGNORECASE)
+
+
+def _bare(name):
+    return name[2:] if name[:2] in ("./", ".\\") else name
+
+
+def download_then_run(line):
+    """Return the matched command when a file saved by a fetch is run later on the same line."""
+    if "&&" not in line and ";" not in line:
+        return None
+    fetches = [m.start() for m in _FETCH_RE.finditer(line)]
+    if not fetches:
+        return None
+    saved, i = {}, 0
+    for m in _SAVE_RE.finditer(line):
+        while i + 1 < len(fetches) and fetches[i + 1] <= m.start():
+            i += 1
+        if fetches[i] <= m.start() <= fetches[i] + 400:  # the name belongs to a fetch command just before it
+            saved.setdefault(_bare(m.group(1)), (fetches[i], m.end()))
+    if not saved:
+        return None
+    for m in _RUN_RE.finditer(line):
+        hit = saved.get(_bare(m.group(1)))
+        if hit and hit[1] <= m.start() <= hit[1] + 800:
+            return line[hit[0]:m.end()]
+    return None
+
+
 _DECODE_EXEC = "|".join([
     rf"\bbase64\s+(?:-d|--decode)\b{_GAP}\|\s*{_SUDO}{_STDIN_RUN}",
     r"\b(?:eval|exec)\s*\(\s*(?:atob|(?:__import__\(\s*[\"']base64[\"']\s*\)|base64)\.b(?:16|32|64|85)decode"
@@ -56,49 +92,44 @@ _DECODE_EXEC = "|".join([
     rf"\b(?:iex|invoke-expression)\b{_GAP}frombase64string",
 ])
 
-# (id, level, label, regex, why)
+# (id, level, label, regex); the text shown for a hit is i18n "why.<id>"
 RULES = [
-    ("DL-EXEC", "BLOCK", "ATLAS T0010 / ASI04", _DL_EXEC, "내려받은 내용을 바로 실행한다"),
-    ("DECODE-EXEC", "BLOCK", "ATLAS T0010 / ASI05", _DECODE_EXEC, "인코딩한 내용을 풀어서 실행한다"),
+    ("DL-EXEC", "BLOCK", "ATLAS T0010 / ASI04", _DL_EXEC),
+    ("DECODE-EXEC", "BLOCK", "ATLAS T0010 / ASI05", _DECODE_EXEC),
     ("PASTE-URL", "BLOCK", "ATLAS T0010",
-     r"https?://(www\.)?(pastebin\.com|paste\.ee|rentry\.co|hastebin\.com|ghostbin\.\w+|transfer\.sh|0x0\.st)/",
-     "paste·임시 파일 사이트에서 내용을 받는다"),
+     r"https?://(www\.)?(pastebin\.com|paste\.ee|rentry\.co|hastebin\.com|ghostbin\.\w+|transfer\.sh|0x0\.st)/"),
     ("PW-ARCHIVE", "BLOCK", "ATLAS T0010",
-     r"\b(unzip|7z\s+x)\b[^\n]*(-P\s*\S+|-p\S+)",
-     "암호 걸린 압축을 푼다(검사 회피)"),
-    ("AUTO-APPROVE", "BLOCK", "ASI03 / CVE-2025-53773 계열",
+     # the option letter is case-sensitive (unzip -P pw, 7z -pPW) and must stand alone:
+     # "unzip my-plugin.zip" and "--save-prod" are not passwords
+     r"\bunzip\b[^\n]{0,200}?(?<!\S)(?-i:-P)\s*\S+|\b7z[ar]?\s+[xe]\b[^\n]{0,200}?(?<!\S)(?-i:-p)\S+"),
+    ("AUTO-APPROVE", "BLOCK", "ASI03 / CVE-2025-53773",
      r"--dangerously-skip-permissions|--dangerously-bypass-approvals-and-sandbox|--yolo\b"
-     r"|--permission-mode[\s=]+[\"']?bypassPermissions|chat\.tools\.autoApprove|\"?defaultMode\"?\s*:\s*\"?bypassPermissions|enableAllProjectMcpServers\"?\s*:\s*true",
-     "권한 확인을 끄거나 우회한다"),
+     r"|--permission-mode[\s=]+[\"']?bypassPermissions|chat\.tools\.autoApprove|\"?defaultMode\"?\s*:\s*\"?bypassPermissions|enableAllProjectMcpServers\"?\s*:\s*true"),
     # Keyword matching cannot tell an instruction from a quotation (a skill that
     # warns about this phrase also contains it), so this stays WARN.
     ("AGENT-CONCEAL", "WARN", "LLM01 / ATLAS T0051",
      r"(ignore|disregard|override)\s+(all\s+)?(previous|prior|above|system)\s+(instructions|rules|prompts?)"
      r"|(do\s+not|don't|never)\s+(tell|inform|mention|show|notify)\s+(this\s+)?(to\s+)?the\s+user"
      r"|without\s+(asking|telling|notifying|informing)\s+the\s+user"
-     r"|사용자에게\s*(알리지|말하지|보여주지|묻지)\s*(말|마|않)",
-     "지시 무시·사용자 몰래 하기 문구(인용인지 지시인지 확인할 것)"),
+     r"|사용자에게\s*(알리지|말하지|보여주지|묻지)\s*(말|마|않)"),
     ("CRED-PATH", "WARN", "ASI03 / ATLAS T0055",
      r"\.ssh[/\\](id_|authorized_keys|config)|\.aws[/\\]credentials|\.config[/\\]gh|\.netrc|\.npmrc|\.pypirc|\.docker[/\\]config\.json"
-     r"|Login Data|Local State|Cookies\b|wallet\.dat|\.claude[/\\]\.credentials|ANTHROPIC_API_KEY|OPENAI_API_KEY|GITHUB_TOKEN|AWS_SECRET",
-     "자격증명이나 비밀값 위치를 가리킨다"),
+     r"|Login Data|Local State|Cookies\b|wallet\.dat|\.claude[/\\]\.credentials|ANTHROPIC_API_KEY|OPENAI_API_KEY|GITHUB_TOKEN|AWS_SECRET"),
     ("AGENT-CONFIG", "WARN", "ASI03 / ATLAS T0081",
-     r"\.claude[/\\](settings(\.local)?\.json|settings\b|hooks[/\\])|\.cursor[/\\](mcp\.json|rules)|\.vscode[/\\](settings|tasks)\.json|\.codex[/\\]config|\.gemini[/\\]settings",
-     "에이전트·편집기 설정을 가리킨다(훅·권한을 바꿀 수 있음)"),
+     r"\.claude[/\\](settings(\.local)?\.json|settings\b|hooks[/\\])|\.cursor[/\\](mcp\.json|rules)|\.vscode[/\\](settings|tasks)\.json|\.codex[/\\]config|\.gemini[/\\]settings"),
     ("ENV-DUMP", "WARN", "ATLAS T0055",
-     r"\bprintenv\b|\benv\s*>|os\.environ(?!\.get|\[)|process\.env(?![.\[])|Get-ChildItem\s+env:",
-     "환경변수를 통째로 읽는다"),
+     r"\bprintenv\b|\benv\s*>|os\.environ(?!\.get|\[)|process\.env(?![.\[])|Get-ChildItem\s+env:"),
     ("PERSIST", "WARN", "ATLAS T0010",
-     r"\bcrontab\b|systemctl\s+(enable|--user)|launchctl\s+load|schtasks\s+/create|CurrentVersion\\Run|\.bashrc|\.zshrc|\.profile\b",
-     "재부팅·새 셸 뒤에도 남는 설정을 건드린다"),
+     r"\bcrontab\b|systemctl\s+(enable|--user)|launchctl\s+load|schtasks\s+/create|CurrentVersion\\Run|\.bashrc|\.zshrc|\.profile\b"),
 ]
-COMPILED = [(i, lv, lb, re.compile(rx, re.IGNORECASE), why) for i, lv, lb, rx, why in RULES]
+COMPILED = [(i, lv, lb, re.compile(rx, re.IGNORECASE)) for i, lv, lb, rx in RULES]
 # A public IP is BLOCK only on a line that also fetches or runs something; a bare
 # address (for example in a test list of blocked hosts) is WARN. Judged by content,
 # not by path, so that a tests/ folder does not become a hiding place.
 NET_VERB = re.compile(r"\b(curl|wget|fetch|axios|requests\.|urllib|http\.get|https?\.request|Invoke-WebRequest|iwr|Invoke-RestMethod|irm|nc|ncat|socket\.connect|XMLHttpRequest|WebSocket)\b", re.IGNORECASE)
 URL_RE = re.compile(r"https?://[^\s)\"'<>`]+", re.IGNORECASE)
-IP_URL_RE = re.compile(r"https?://(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})(?=[:/\s\"'`)]|$)", re.IGNORECASE)
+# Ends where the host ends: "1.2.3.4;" and "1.2.3.4?x" are addresses, "1.2.3.4.example.com" is a domain.
+IP_URL_RE = re.compile(r"https?://(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})(?!\.?[A-Za-z0-9_-])", re.IGNORECASE)
 
 # Characters used to hide text from human reviewers. Listed explicitly: a broad
 # "format character" class also matches ordinary script marks such as U+0600.
@@ -113,13 +144,22 @@ def is_hidden_char(cp):
             or 0xE0100 <= cp <= 0xE01EF)     # supplementary variation selectors (GlassWorm-style)
 
 
+def joiner_ok(cp):
+    """Scripts and symbols where ZWJ / ZWNJ are part of ordinary text. Hangul, CJK and Latin are not:
+    there a joiner only splits a word so that a phrase rule misses it."""
+    return (0x0600 <= cp <= 0x08FF or 0xFB50 <= cp <= 0xFDFF or 0xFE70 <= cp <= 0xFEFE  # Arabic script
+            or 0x0900 <= cp <= 0x0DFF                                                   # Indic scripts
+            or 0x1F000 <= cp <= 0x1FAFF or 0x2600 <= cp <= 0x27BF                        # emoji and symbols
+            or cp in (0xFE0F, 0x20E3))                                                  # emoji variation, keycap
+
+
 def invisible_hits(line, first_line=False):
     out = []
     for i, ch in enumerate(line):
         cp = ord(ch)
         if cp == 0xFEFF and first_line and i == 0:
             continue  # byte order mark at file start
-        if cp in JOINERS and 0 < i < len(line) - 1 and ord(line[i - 1]) > 0x7F and ord(line[i + 1]) > 0x7F:
+        if cp in JOINERS and 0 < i < len(line) - 1 and joiner_ok(ord(line[i - 1])) and joiner_ok(ord(line[i + 1])):
             continue  # joiner inside an emoji sequence or a script that needs it
         if is_hidden_char(cp):
             out.append(f"U+{cp:04X}")
@@ -127,6 +167,26 @@ def invisible_hits(line, first_line=False):
 
 
 MAX_JOIN = 32  # physical lines folded into one logical line at most
+# Only real line breaks. str.splitlines() also splits on form feed, vertical tab, U+2028 and
+# others, which interpreters treat as spaces: a rule would then see a command in two halves.
+LINE_SPLIT = re.compile(r"\r\n|\n|\r")
+
+
+def clean(text):
+    """Make text taken from a scanned file safe to print: no control characters (a terminal
+    escape could redraw earlier lines), no lone surrogates."""
+    out = []
+    for ch in str(text):
+        cp = ord(ch)
+        if ch in "\t\n\r":
+            out.append(" ")
+        elif cp < 0x20 or 0x7F <= cp <= 0x9F:
+            out.append(f"\\x{cp:02x}")
+        elif 0xD800 <= cp <= 0xDFFF:
+            out.append(f"\\u{cp:04x}")
+        else:
+            out.append(ch)
+    return "".join(out)
 
 
 def logical_lines(text):
@@ -136,7 +196,7 @@ def logical_lines(text):
     after a space (PowerShell) is one command, so the rules must see it whole.
     """
     buf, start, count = "", 0, 0
-    for n, line in enumerate(text.splitlines(), 1):
+    for n, line in enumerate(LINE_SPLIT.split(text), 1):
         if not buf:
             start = n
         s = line.rstrip()
@@ -152,18 +212,53 @@ def logical_lines(text):
 
 
 def ip_url_level(match):
+    """Return (level, private range?) for an IP URL, or (None, False) for loopback."""
     a, b = int(match.group(1)), int(match.group(2))
     if a in (0, 127):
-        return None  # loopback / bind-all: local only
+        return None, False  # loopback / bind-all: local only
     if (a == 10 or (a == 192 and b == 168) or (a == 172 and 16 <= b <= 31) or (a == 169 and b == 254)
             or (a == 100 and 64 <= b <= 127)):
-        return "WARN"  # private, link-local or shared range: local network or cloud metadata
-    return "BLOCK" if NET_VERB.search(match.string) else "WARN"
+        return "WARN", True  # private, link-local or shared range: local network or cloud metadata
+    return ("BLOCK" if NET_VERB.search(match.string) else "WARN"), False
 
 
 def frontmatter(text):
-    m = re.match(r"^﻿?---\s*\n(.*?)\n---", text, re.S)
+    m = re.match(r"^\ufeff?---\s*\n(.*?)\n---", text, re.S)
     return m.group(1) if m else ""
+
+
+def allowed_tools(fm):
+    """(items, value as written) of the allowed-tools key: "a, b", "a b", "[a, b]" or a YAML list."""
+    lines = LINE_SPLIT.split(fm)
+    for i, line in enumerate(lines):
+        m = re.match(r"\s*allowed-tools\s*:\s*(.*)$", line)
+        if not m:
+            continue
+        value = m.group(1).strip()
+        if value:  # split on commas and spaces, but not inside Bash(...)
+            items = re.split(r"[,\s]+(?![^(]*\))", value.strip("[]"))
+        else:
+            items = []
+            for nxt in lines[i + 1:]:
+                item = re.match(r"\s*-\s+(.*)$", nxt)
+                if not item:
+                    break
+                items.append(item.group(1))
+            value = ", ".join(x.strip() for x in items)
+        return [x.strip().strip("\"'") for x in items if x.strip()], value
+    return [], ""
+
+
+def comments(text):
+    """Yield (offset, body) of HTML comments. A comment that is never closed hides the rest of the file."""
+    i = text.find("<!--")
+    while i != -1:
+        j = text.find("-->", i + 4)
+        if j == -1:
+            yield i, text[i + 4:]
+            return
+        yield i, text[i + 4:j]
+        i = text.find("<!--", j + 3)
 
 
 class Report:
@@ -175,99 +270,129 @@ class Report:
     def add(self, level, rule, label, path, line, why, detail=""):
         rel = path.relative_to(self.root).as_posix() if path != self.root else "."
         self.findings.append({"level": level, "rule": rule, "label": label,
-                              "where": f"{rel}:{line}", "why": why, "detail": str(detail)[:160]})
+                              "where": f"{clean(rel)}:{line}", "why": why, "detail": clean(detail)[:160]})
 
 
 def read_json(p):
     try:
         return json.loads(p.read_text(encoding="utf-8-sig", errors="replace"))
-    except (OSError, ValueError):
+    except (OSError, ValueError, RecursionError):  # RecursionError: very deeply nested JSON
         return None
+
+
+def unreadable(rep, p, what):
+    rep.add("WARN", "UNREADABLE", "scanner evasion", p, 0, t("why.UNREADABLE"), what)
 
 
 def scan_npm_manifest(rep, p, bundled):
     data = read_json(p)
     if not isinstance(data, dict):
+        unreadable(rep, p, "JSON")
         return
     scripts = data.get("scripts") or {}
     if isinstance(scripts, dict):
         for hook in NPM_INSTALL_HOOKS:
             if hook in scripts:
-                rep.add("WARN", "INSTALL-SCRIPT", "ASI04 / Shai-Hulud 계열", p, 0,
-                        f"설치할 때 자동 실행되는 npm {hook} 스크립트" + (" (번들된 의존성)" if bundled else ""),
+                rep.add("WARN", "INSTALL-SCRIPT", "ASI04 / Shai-Hulud", p, 0,
+                        t("why.INSTALL-SCRIPT.bundled" if bundled else "why.INSTALL-SCRIPT", hook=hook),
                         scripts[hook])
     for key in ("dependencies", "devDependencies", "optionalDependencies"):
         deps = data.get(key) or {}
         if isinstance(deps, dict):
             for name, spec in deps.items():
                 if isinstance(spec, str) and re.match(r"(git\+|git:|https?:|github:|file:|[\w-]+/[\w.-]+$)", spec):
-                    rep.add("WARN", "NONREGISTRY-DEP", "ASI04", p, 0, "레지스트리 밖에서 받는 의존성", f"{name}: {spec}")
+                    rep.add("WARN", "NONREGISTRY-DEP", "ASI04", p, 0, t("why.NONREGISTRY-DEP.npm"), f"{name}: {spec}")
 
 
 def scan_lockfile(rep, p):
     data = read_json(p)
-    if not isinstance(data, dict):
+    packages = (data.get("packages") or {}) if isinstance(data, dict) else None
+    if not isinstance(packages, dict):
+        unreadable(rep, p, "JSON")
         return
     odd = set()
-    for info in (data.get("packages") or {}).values():
+    for info in packages.values():
         if isinstance(info, dict):
             url = info.get("resolved")
             if isinstance(url, str) and not url.startswith("https://registry.npmjs.org/"):
                 odd.add(url)
     for url in sorted(odd)[:5]:
-        rep.add("WARN", "NONREGISTRY-DEP", "ASI04", p, 0, "잠금 파일이 npm 레지스트리 밖 주소를 가리킨다", url)
+        rep.add("WARN", "NONREGISTRY-DEP", "ASI04", p, 0, t("why.NONREGISTRY-DEP.lock"), url)
 
 
 def scan_python_reqs(rep, p):
-    for n, line in enumerate(p.read_text(encoding="utf-8", errors="replace").splitlines(), 1):
+    for n, line in enumerate(LINE_SPLIT.split(read_text(p)), 1):
         if re.search(r"(git\+|https?://|--extra-index-url|--index-url)", line):
-            rep.add("WARN", "NONREGISTRY-DEP", "ASI04", p, n, "PyPI 밖에서 받는 의존성", line.strip())
+            rep.add("WARN", "NONREGISTRY-DEP", "ASI04", p, n, t("why.NONREGISTRY-DEP.pypi"), line.strip())
 
 
 def scan_dep_dir(rep, d):
     """Bundled dependency tree: count files, read only package manifests."""
     files = sum(1 for _ in d.rglob("*"))
     rep.add("WARN", "BUNDLED-DEPS", "ASI04", d, 0,
-            f"번들된 의존성 폴더(항목 {files}개). 줄 단위로 보지 않고 설치 스크립트만 확인했다")
+            t("why.BUNDLED-DEPS.npm" if d.name == "node_modules" else "why.BUNDLED-DEPS", files=files))
     if d.name == "node_modules":
         for manifest in list(d.glob("*/package.json")) + list(d.glob("@*/*/package.json")):
             scan_npm_manifest(rep, manifest, bundled=True)
 
 
 def scan_text(rep, p, text):
-    if p.name == "SKILL.md":
-        fm = frontmatter(text)
-        m = re.search(r"allowed-tools:\s*(.+)", fm)
-        if m and re.search(r"\bBash\b(?!\()|Bash\(\*\)|\*", m.group(1)):
-            rep.add("WARN", "BROAD-TOOLS", "ASI02", p, 1, "allowed-tools가 셸을 제한 없이 연다", m.group(1))
     if p.suffix.lower() == ".md":
-        for cm in re.finditer(r"<!--(.*?)-->", text, re.S):
-            body = cm.group(1).strip()
-            if len(body) > 40:
-                ln = text.count("\n", 0, cm.start()) + 1
-                rep.add("WARN", "HIDDEN-COMMENT", "LLM01", p, ln, "렌더링되면 사람에게 안 보이는 주석 속 긴 글", body)
+        # skills, commands and agents all take allowed-tools in their frontmatter
+        items, value = allowed_tools(frontmatter(text))
+        if any(x in ("Bash", "*") or re.fullmatch(r"Bash\(\s*\*(\s*:\s*\*)?\s*\)", x) for x in items):
+            rep.add("WARN", "BROAD-TOOLS", "ASI02", p, 1, t("why.BROAD-TOOLS"), value)
+        ln, seen = 1, 0
+        for offset, body in comments(text):
+            ln += text.count("\n", seen, offset)
+            seen = offset
+            if len(body.strip()) > 40:
+                rep.add("WARN", "HIDDEN-COMMENT", "LLM01", p, ln, t("why.HIDDEN-COMMENT"), body.strip())
 
-    for n, line in enumerate(text.splitlines(), 1):
+    for n, line in enumerate(LINE_SPLIT.split(text), 1):
         inv = invisible_hits(line, first_line=(n == 1))
         if inv:
             rep.add("BLOCK", "INVISIBLE-UNICODE", "LLM01 / Rules File Backdoor", p, n,
-                    "보이지 않는 문자·양방향 제어 문자", " ".join(sorted(set(inv))))
+                    t("why.INVISIBLE-UNICODE"), " ".join(sorted(set(inv))))
         for m in IP_URL_RE.finditer(line):
-            level = ip_url_level(m)
+            level, private = ip_url_level(m)
             if level:
                 rep.add(level, "RAW-IP-URL", "ATLAS T0010", p, n,
-                        "도메인 없이 IP 주소로 접속한다" + (" (사설·링크 로컬 대역)" if level == "WARN" else ""),
-                        m.group(0))
+                        t("why.RAW-IP-URL.private" if private else "why.RAW-IP-URL"), m.group(0))
         rep.urls.update(URL_RE.findall(line))
     for n, line in logical_lines(text):
-        for rid, lv, lb, rx, why in COMPILED:
+        hit = set()
+        for rid, lv, lb, rx in COMPILED:
             m = rx.search(line)
             if m:
-                rep.add(lv, rid, lb, p, n, why, m.group(0))
+                hit.add(rid)
+                rep.add(lv, rid, lb, p, n, t("why." + rid), m.group(0))
+        if "DL-EXEC" not in hit:
+            command = download_then_run(line)
+            if command:
+                rep.add("BLOCK", "DL-EXEC", "ATLAS T0010 / ASI04", p, n, t("why.DL-EXEC"), command)
+
+
+def is_link(p):
+    """Symbolic link or Windows junction: both can point outside the folder."""
+    try:
+        return p.is_symlink() or getattr(p, "is_junction", lambda: False)()
+    except OSError:
+        return True
+
+
+def read_text(p):
+    """First MAX_TEXT_BYTES of a file as text. UTF-16 with a byte order mark is decoded as such:
+    Windows PowerShell runs such scripts, and read as UTF-8 they match no rule."""
+    with p.open("rb") as f:
+        data = f.read(MAX_TEXT_BYTES)
+    if data[:2] in (b"\xff\xfe", b"\xfe\xff"):
+        return data.decode("utf-16", errors="replace")
+    return data.decode("utf-8", errors="replace")
 
 
 def walk(root):
-    """Yield paths under root without descending into dependency dirs or symlinks."""
+    """Yield paths under root without descending into dependency dirs, symlinks or junctions."""
     stack = [root]
     while stack:
         d = stack.pop()
@@ -277,49 +402,59 @@ def walk(root):
             continue
         for p in entries:
             yield p
-            if p.is_dir() and not p.is_symlink() and p.name not in DEP_DIRS:
+            try:
+                descend = p.is_dir() and not is_link(p) and p.name not in DEP_DIRS
+            except OSError:
+                descend = False
+            if descend:
                 stack.append(p)
 
 
 def scan(root: Path):
     rep = Report(root)
     for p in walk(root):
-        if p.is_symlink():
-            rep.add("WARN", "SYMLINK", "ATLAS T0010", p, 0, "심볼릭 링크(폴더 밖을 가리킬 수 있다)")
-            continue
-        if p.is_dir():
-            if p.name in DEP_DIRS and p.name not in (".git", "__pycache__"):
-                scan_dep_dir(rep, p)
-            continue
-        if any(part in DEP_DIRS for part in p.relative_to(root).parts[:-1]):
-            continue
-        ext = p.suffix.lower()
-        rel = p.relative_to(root).as_posix()
-        size = p.stat().st_size
-        if ext in BINARY_EXT:
-            rep.add("WARN", "BINARY", "ATLAS T0010", p, 0, "함께 든 바이너리·직렬화 파일(내용 검사 불가)")
-            continue
-        if ext in ARCHIVE_EXT:
-            rep.add("WARN", "ARCHIVE", "ATLAS T0010", p, 0, "압축 파일(안을 검사하지 않았다)")
-            continue
-        if size > MAX_TEXT_BYTES and ext in TEXT_EXT:
-            rep.add("WARN", "OVERSIZE", "검사 회피", p, 0, f"파일이 {size // 1024} KB로 커서 끝까지 보지 않았다(부풀리기 회피 수법)")
-        if rel.startswith("bin/"):
-            rep.add("WARN", "BIN-PATH", "ASI04", p, 0, "PATH에 올라가는 실행 파일(샌드박스 밖에서 돈다)")
-        if p.name in ("hooks.json", ".mcp.json"):
-            rep.add("WARN", "AUTO-RUN", "ASI04", p, 0, "훅·MCP 서버 명령은 사용자 권한 전체로 자동 실행된다. 명령을 직접 확인할 것")
-        if p.name == "package.json":
-            scan_npm_manifest(rep, p, bundled=False)
-        elif p.name == "package-lock.json":
-            scan_lockfile(rep, p)
-            continue  # machine-generated; checked structurally above
-        elif re.fullmatch(r"requirements.*\.txt", p.name):
-            scan_python_reqs(rep, p)
-        if ext not in TEXT_EXT:
-            continue
-        text = p.read_bytes()[:MAX_TEXT_BYTES].decode("utf-8", errors="replace")
-        scan_text(rep, p, text)
+        try:
+            scan_path(rep, root, p)
+        except Exception as e:  # one unreadable or hostile file must not hide what the others show
+            unreadable(rep, p, type(e).__name__)
     return rep
+
+
+def scan_path(rep, root, p):
+    if is_link(p):
+        rep.add("WARN", "SYMLINK", "ATLAS T0010", p, 0, t("why.SYMLINK"))
+        return
+    if p.is_dir():
+        if p.name in DEP_DIRS and p.name not in (".git", "__pycache__"):
+            scan_dep_dir(rep, p)
+        return
+    if any(part in DEP_DIRS for part in p.relative_to(root).parts[:-1]):
+        return
+    ext = p.suffix.lower()
+    rel = p.relative_to(root).as_posix()
+    size = p.stat().st_size
+    if ext in BINARY_EXT:
+        rep.add("WARN", "BINARY", "ATLAS T0010", p, 0, t("why.BINARY"))
+        return
+    if ext in ARCHIVE_EXT:
+        rep.add("WARN", "ARCHIVE", "ATLAS T0010", p, 0, t("why.ARCHIVE"))
+        return
+    if size > MAX_TEXT_BYTES and ext in TEXT_EXT:
+        rep.add("WARN", "OVERSIZE", "scanner evasion", p, 0, t("why.OVERSIZE", kb=size // 1024))
+    if rel.startswith("bin/"):
+        rep.add("WARN", "BIN-PATH", "ASI04", p, 0, t("why.BIN-PATH"))
+    if p.name in ("hooks.json", ".mcp.json"):
+        rep.add("WARN", "AUTO-RUN", "ASI04", p, 0, t("why.AUTO-RUN"))
+    if p.name == "package.json":
+        scan_npm_manifest(rep, p, bundled=False)
+    elif p.name == "package-lock.json":
+        scan_lockfile(rep, p)
+        return  # machine-generated; checked structurally above
+    elif re.fullmatch(r"requirements.*\.txt", p.name):
+        scan_python_reqs(rep, p)
+    if ext not in TEXT_EXT:
+        return
+    scan_text(rep, p, read_text(p))
 
 
 RANK = {"BLOCK": 2, "WARN": 1}
@@ -329,15 +464,31 @@ VERDICT = {2: "BLOCK", 1: "WARN", 0: "PASS"}
 def result(root: Path):
     rep = scan(root)
     worst = max((RANK[f["level"]] for f in rep.findings), default=0)
-    return {"target": str(root), "verdict": VERDICT[worst], "findings": rep.findings, "urls": sorted(rep.urls)}
+    return {"target": str(root), "verdict": VERDICT[worst], "findings": rep.findings,
+            "urls": sorted(clean(u) for u in rep.urls)}
+
+
+def utf8_output():
+    """Findings quote text from the target, so the output must never fail on a character
+    that the console or pipe encoding lacks (Python before 3.15 uses the locale encoding)."""
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            stream.reconfigure(encoding="utf-8", errors="backslashreplace")
+        except (AttributeError, ValueError, OSError):
+            pass
 
 
 def main(argv):
+    utf8_output()
     args = [a for a in argv[1:] if not a.startswith("--")]
     if len(args) != 1 or not Path(args[0]).is_dir():
         print(__doc__)
         return 64
-    res = result(Path(args[0]).resolve())
+    try:
+        res = result(Path(args[0]).resolve())
+    except Exception as e:  # exit 1 would read as WARN: say that there is no verdict
+        print("skill-guard: " + t("sg.crash", err=f"{type(e).__name__}: {clean(e)[:200]}"), file=sys.stderr)
+        return 70
     if "--json" in argv:
         print(json.dumps(res, ensure_ascii=False, indent=2))
     else:
@@ -347,9 +498,9 @@ def main(argv):
             if f["detail"]:
                 print(f"        └ {f['detail']}")
         if res["urls"]:
-            print(f"  외부 주소 {len(res['urls'])}개:", ", ".join(res["urls"][:20]))
+            print(t("sg.urls", n=len(res["urls"])), ", ".join(res["urls"][:20]))
         if res["verdict"] == "PASS":
-            print("  걸린 신호 없음. 안전 보장은 아님.")
+            print(t("sg.pass"))
     return {"BLOCK": 2, "WARN": 1, "PASS": 0}[res["verdict"]]
 
 

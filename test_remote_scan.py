@@ -6,6 +6,7 @@ import unittest
 from pathlib import Path
 
 import remote_scan as rs
+from i18n import t
 
 FIX = Path(__file__).parent / "fixtures"
 
@@ -26,14 +27,15 @@ class Parsing(unittest.TestCase):
         self.assertEqual((p.url, p.ref, p.subpath), ("https://github.com/o/r.git", "main", "skills/web"))
         p = rs.plan_skills("o/r@v1.2.3")
         self.assertEqual((p.url, p.ref), ("https://github.com/o/r.git", "v1.2.3"))
-        p = rs.plan_skills("git@github.com:o/r.git")
-        self.assertEqual(p.url, "git@github.com:o/r.git")
+        with self.assertRaises(rs.UsageError):  # ssh would sign in with the user's keys
+            rs.plan_skills("git@github.com:o/r.git")
         self.assertEqual(rs.plan_skills("example.invalid").method, "none")
         p = rs.plan_skills(str(FIX / "benign-notes"))
         self.assertEqual(p.method, "local")
 
     def test_dangerous_urls_are_refused(self):
-        for url in ("ext::sh -c touch% /tmp/x", "-uhelp", "file:///etc", "fd::0", "notaurl"):
+        for url in ("ext::sh -c touch% /tmp/x", "-uhelp", "file:///etc", "fd::0", "notaurl",
+                    "ssh://git@example.invalid/o/r.git", "git@example.invalid:o/r.git", "https://example.invalid/o r.git", 5):
             with self.subTest(url=url), self.assertRaises(rs.UsageError):
                 rs.check_git_url(url)
 
@@ -49,6 +51,10 @@ class PluginResolution(unittest.TestCase):
         plugins = [
             {"name": "local-one", "source": "./plugins/local-one"},
             {"name": "escape", "source": "./../outside"},
+            {"name": "bare", "source": "plugins/local-one"},
+            {"name": "badsub", "source": {"source": "git-subdir", "url": "o/r", "path": "../../.."}},
+            {"name": "badref", "source": {"source": "github", "repo": "o/r", "ref": "--upload-pack=x"}},
+            {"name": "badrepo", "source": {"source": "github", "repo": "o/r --upload-pack=x"}},
             {"name": "pinned", "source": {"source": "git-subdir", "url": "https://github.com/o/r.git",
                                           "path": "plugins/x", "sha": "a" * 40}},
             {"name": "unpinned", "source": {"source": "github", "repo": "o/r"}},
@@ -76,12 +82,21 @@ class PluginResolution(unittest.TestCase):
         with self.assertRaises(rs.UsageError):
             self.plan("escape@m")
 
+    def test_bare_relative_source_without_plugin_root(self):
+        p = self.plan("bare@m")
+        self.assertEqual(Path(p.local), (self.market / "plugins" / "local-one").resolve())
+
+    def test_hostile_source_fields_are_refused(self):
+        for spec in ("badsub@m", "badref@m", "badrepo@m"):
+            with self.subTest(spec=spec), self.assertRaises(rs.UsageError):
+                self.plan(spec)
+
     def test_git_sources_and_pin_note(self):
         p = self.plan("pinned@m")
         self.assertEqual((p.url, p.subpath, p.sha), ("https://github.com/o/r.git", "plugins/x", "a" * 40))
-        self.assertFalse(any("고정돼 있지 않습니다" in n for n in p.notes))
+        self.assertNotIn(t("rs.not_pinned"), p.notes)
         p = self.plan("unpinned@m")
-        self.assertTrue(any("고정돼 있지 않습니다" in n for n in p.notes))
+        self.assertIn(t("rs.not_pinned"), p.notes)
 
     def test_command_and_npm_are_unscanned(self):
         p = self.plan("cmd@m")
@@ -94,6 +109,81 @@ class PluginResolution(unittest.TestCase):
         for spec in ("x@nope", "nope@m", "noat"):
             with self.subTest(spec=spec), self.assertRaises(rs.UsageError):
                 self.plan(spec)
+
+
+class Review(unittest.TestCase):
+    """Defects found by a cold review on 2026-12-14. Each test failed before the fix."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.base = Path(self.tmp.name)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def skills_dir(self, *names):
+        root = self.base / "repo"
+        for n in names:
+            (root / "skills" / n).mkdir(parents=True)
+            (root / "skills" / n / "SKILL.md").write_text("ok\n", encoding="utf-8")
+        return root
+
+    def test_install_hint_cannot_carry_a_command(self):
+        root = self.skills_dir("good-one", "a$(Write-Host INJECTED)", "it's")
+        hints = rs.install_hints(rs.Plan("skills", "o/r"), root, None)
+        copies = [h for h in hints if h.startswith("Copy-Item")]
+        self.assertEqual(len(copies), 1)
+        self.assertIn("good-one", copies[0])
+        self.assertNotIn('"', copies[0])  # single quotes only: PowerShell expands $(...) inside double quotes
+        self.assertIn("-LiteralPath '", copies[0])
+        self.assertFalse(any("Copy-Item" in h and "INJECTED" in h for h in hints))
+        self.assertIn(t("rs.unsafe_name", name="a$(Write-Host INJECTED)"), hints)
+        self.assertIn(t("rs.unsafe_name", name="it's"), hints)
+
+    def test_plugin_entries_of_the_wrong_type_do_not_crash(self):
+        mdir = self.base / "m" / ".claude-plugin"
+        mdir.mkdir(parents=True)
+        (mdir / "marketplace.json").write_text(json.dumps({"name": "m", "plugins": ["p", {"name": "q", "source": "./q"}]}),
+                                               encoding="utf-8")
+        self.assertTrue(rs.marketplace_overview(self.base / "m"))
+        (self.base / "known_marketplaces.json").write_text(json.dumps({"m": {"installLocation": str(self.base / "m")}}),
+                                                           encoding="utf-8")
+        with self.assertRaises(rs.UsageError):
+            rs.plan_plugin("nope@m", plugins_root=self.base)
+
+    def test_refs_that_look_like_options_are_refused(self):
+        for ref in ("--upload-pack=x", "-q"):
+            with self.subTest(ref=ref), self.assertRaises(rs.UsageError):
+                rs.git_fetch("https://example.invalid/r.git", ref, "", self.base / "d1")
+        with self.assertRaises(rs.UsageError):
+            rs.git_fetch("https://example.invalid/r.git", "", "--upload-pack=x", self.base / "d2")
+        self.assertEqual(rs.plan_skills("o/r@--upload-pack=x").method, "git")  # parsed, then refused at fetch
+
+    def test_options_are_parsed_by_position(self):
+        url = "https://example.invalid/o/r.git"
+        plan, opts = rs.build_plan(["git", url, "--ref", "git", "--path=skills/x", "--json"])
+        self.assertEqual((plan.url, plan.ref, plan.subpath, "--json" in opts), (url, "git", "skills/x", True))
+        plan, _ = rs.build_plan(["--ref", "v1", "git", url])
+        self.assertEqual(plan.ref, "v1")
+        for argv in (["skills", "o/r", "--ref", "v1"],   # the option would be ignored
+                     ["git", url, "--ref"],              # value missing
+                     ["git", url, "--unknown"],
+                     ["git", url, "--path", "../.."]):   # checked later, at run time
+            with self.subTest(argv=argv), self.assertRaises(rs.UsageError):
+                plan, _ = rs.build_plan(argv)
+                rs.run(plan, store=self.base / "store")
+
+    def test_unexpected_error_is_not_reported_as_warn(self):
+        import contextlib
+        import io
+        real = rs.run
+        rs.run = lambda plan: (_ for _ in ()).throw(KeyError("boom"))
+        try:
+            with contextlib.redirect_stderr(io.StringIO()) as err:
+                self.assertEqual(rs.main(["x", "skills", str(FIX / "benign-notes")]), 70)
+            self.assertIn("KeyError", err.getvalue())
+        finally:
+            rs.run = real
 
 
 def make_repo(path: Path, files):
@@ -123,6 +213,29 @@ class Fetching(unittest.TestCase):
 
     def tearDown(self):
         self.tmp.cleanup()
+
+    def test_subpath_cannot_leave_the_fetched_copy(self):
+        outside = Path(self.tmp.name) / "clean-folder"
+        outside.mkdir()
+        (outside / "SKILL.md").write_text("ok\n", encoding="utf-8")
+        for sub in ("../../../clean-folder", str(outside), "plugins/x/../../../../../clean-folder"):
+            with self.subTest(sub=sub):
+                plan = rs.Plan("plugin", "x@m", url=self.url, subpath=sub, sha=self.head, name="x")
+                with self.assertRaises(rs.UsageError):
+                    rs.run(plan, allow_file=True, store=self.store)
+
+    def test_sha_written_in_upper_case_is_the_same_commit(self):
+        plan = rs.Plan("plugin", "ok@m", url=self.url, subpath="skills/ok", sha=self.head.upper(), name="ok")
+        res = rs.run(plan, allow_file=True, store=self.store)
+        self.assertEqual(res["verdict"], "PASS")
+
+    def test_commit_that_differs_from_the_pin_is_block(self):
+        # a clean folder, but the entry's "sha" does not name the commit that was fetched
+        plan = rs.Plan("plugin", "ok@m", url=self.url, subpath="skills/ok", sha="HEAD", name="ok")
+        res = rs.run(plan, allow_file=True, store=self.store)
+        self.assertEqual(res["findings"], [])
+        self.assertEqual(res["verdict"], "BLOCK")
+        self.assertIn(t("rs.sha_mismatch", pinned="HEAD", head=self.head[:12]), res["notes"])
 
     def test_fetch_subdir_scans_and_keeps_copy(self):
         plan = rs.Plan("plugin", "x@m", url=self.url, subpath="plugins/x", sha=self.head, name="x")

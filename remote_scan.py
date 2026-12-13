@@ -7,9 +7,10 @@ Usage:
   python -I remote_scan.py git <git URL> [--ref REF] [--path SUBDIR] [--json]
 
 Fetching uses git only, with credentials, hooks, symlinks, LFS and the ext/file protocols turned off.
-Nothing from the target is executed. Scanned copies are kept in ~/.skill-guard/scanned/ so that the
+ssh addresses are refused (git would sign in with your keys). Nothing from the target is executed. Scanned copies are kept in ~/.skill-guard/scanned/ so that the
 install can be done from the exact copy that was scanned.
-Exit code: 0 PASS, 1 WARN, 2 BLOCK, 3 UNSCANNED (source type not fetchable here), 64 usage, 65 fetch failed.
+Exit code: 0 PASS, 1 WARN, 2 BLOCK, 3 UNSCANNED (source type not fetchable here), 64 usage, 65 fetch failed,
+70 the scan itself failed (no verdict).
 """
 import json
 import os
@@ -24,14 +25,22 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))  # our own folder only (python -I drops it)
 import skill_guard  # noqa: E402
+from i18n import t  # noqa: E402
 
 HOME = Path.home()
 PLUGINS_ROOT = Path(os.environ.get("CLAUDE_CODE_PLUGIN_CACHE_DIR") or HOME / ".claude" / "plugins")
 STORE = HOME / ".skill-guard" / "scanned"
 SHA_RE = re.compile(r"^[0-9a-f]{40}$")
+SAFE_NAME = re.compile(r"[\w.-]+(?: [\w.-]+)*")  # a folder name that is safe to print inside a command
+# PowerShell also ends a single-quoted string at the typographic quotes
+_PS_UNSAFE = re.compile("['‘’‚‛\\x00-\\x1f\\x7f]")
 
 
 class UsageError(Exception):
+    pass
+
+
+class FetchError(Exception):
     pass
 
 
@@ -53,18 +62,43 @@ class Plan:
 # ---------- parsing ----------
 
 def check_git_url(url, allow_file=False):
-    """Refuse URL forms that can run commands or read local files."""
-    if not url or url.startswith("-"):
-        raise UsageError(f"쓸 수 없는 주소: {url!r}")
+    """Refuse URL forms that can run commands, read local files or sign in as the user."""
+    if not isinstance(url, str) or not url or url.startswith("-") or re.search(r"[\s\x00-\x1f\x7f]", url):
+        raise UsageError(t("rs.bad_url", url=repr(url)))
     if url.lower().startswith(("ext::", "fd::")) or "::" in url.split("/")[0]:
-        raise UsageError(f"명령을 실행할 수 있는 git 전송 방식이라 거부: {url}")
+        raise UsageError(t("rs.exec_transport", url=url))
     if url.lower().startswith("file:"):
         if not allow_file:
-            raise UsageError(f"file:// 주소는 거부(로컬 폴더는 경로로 직접 주세요): {url}")
+            raise UsageError(t("rs.file_url", url=url))
         return url
-    if re.match(r"^(https?|ssh|git)://", url, re.I) or re.match(r"^[\w.-]+@[\w.-]+:", url):
+    if re.match(r"^ssh://", url, re.I) or re.match(r"^[\w.-]+@[\w.-]+:", url):
+        raise UsageError(t("rs.ssh_url", url=url))  # ssh uses the user's keys: "credentials off" would not hold
+    if re.match(r"^(https?|git)://", url, re.I):
         return url
-    raise UsageError(f"git 주소로 볼 수 없음: {url}")
+    raise UsageError(t("rs.not_git", url=url))
+
+
+def check_ref(value):
+    """A ref or commit is passed to git as an argument, so it must not read as an option."""
+    if not isinstance(value, str) or value.startswith("-") or re.search(r"[\s\x00-\x1f\x7f]", value):
+        raise UsageError(t("rs.bad_ref", ref=repr(value)))
+    return value
+
+
+def check_subpath(sub):
+    """A folder inside the fetched repository: relative and without `..`. Returns it normalised."""
+    if not isinstance(sub, str):
+        raise UsageError(t("rs.subpath_outside", path=repr(sub)))
+    parts = [x for x in re.split(r"[\\/]+", sub) if x not in ("", ".")]
+    if sub.startswith(("/", "\\")) or re.match(r"^[A-Za-z]:", sub) or ".." in parts:
+        raise UsageError(t("rs.subpath_outside", path=sub))
+    return "/".join(parts)
+
+
+def ps_quote(text):
+    """Single-quoted PowerShell literal (no $(...) expansion), or None when the text could end the quotes."""
+    text = str(text)
+    return None if _PS_UNSAFE.search(text) else f"'{text}'"
 
 
 def github_shorthand(text):
@@ -106,7 +140,7 @@ def plan_marketplace(spec):
         plan.url, plan.ref = check_git_url(url), ref
         return plan
     plan.method = "none"
-    plan.unscanned_reason = "marketplace.json 파일 주소(URL 소스)는 여기서 받지 않습니다. 그 파일이 가리키는 플러그인을 하나씩 검사하세요."
+    plan.unscanned_reason = t("rs.market_url")
     return plan
 
 
@@ -125,65 +159,80 @@ def plan_skills(spec):
         plan.url = check_git_url(spec)
         return plan
     plan.method = "none"
-    plan.unscanned_reason = ("이 형식(직접 내려받기, well-known 사이트, Azure Repos 등)은 아직 지원하지 않습니다. "
-                             "임시 폴더로 직접 받은 뒤 skill_guard.py로 검사하세요.")
+    plan.unscanned_reason = t("rs.unsupported_form")
     return plan
 
 
 def plan_plugin(spec, plugins_root=PLUGINS_ROOT):
     name, at, market = spec.partition("@")
     if not at or not name or not market:
-        raise UsageError("플러그인은 name@marketplace 형식으로 주세요.")
+        raise UsageError(t("rs.plugin_form"))
     plan = Plan("plugin", spec, name=name)
     known_file = plugins_root / "known_marketplaces.json"
     try:
         known = json.loads(known_file.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        raise UsageError(f"{known_file}를 읽지 못했습니다. 마켓플레이스를 먼저 추가했는지 확인하세요.")
+    except (OSError, ValueError, RecursionError):
+        known = None
+    if not isinstance(known, dict):
+        raise UsageError(t("rs.known_unreadable", path=known_file))
     if market not in known:
-        raise UsageError(f"추가된 마켓플레이스에 {market}이 없습니다. 먼저 marketplace 검사 후 추가하세요.")
-    root = Path(known[market].get("installLocation", ""))
+        raise UsageError(t("rs.market_missing", market=market))
+    location = known[market].get("installLocation") if isinstance(known[market], dict) else None
+    if not isinstance(location, str) or not location:
+        raise UsageError(t("rs.unreadable", path=known_file))
+    root = Path(location)
     mfile = root / ".claude-plugin" / "marketplace.json"
     try:
         manifest = json.loads(mfile.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        raise UsageError(f"{mfile}를 읽지 못했습니다.")
-    entry = next((e for e in manifest.get("plugins", []) if e.get("name") == name), None)
+    except (OSError, ValueError, RecursionError):
+        manifest = None
+    if not isinstance(manifest, dict):
+        raise UsageError(t("rs.unreadable", path=mfile))
+    plugins = manifest.get("plugins")
+    entry = next((e for e in (plugins if isinstance(plugins, list) else [])
+                  if isinstance(e, dict) and e.get("name") == name), None)
     if entry is None:
-        raise UsageError(f"{market}에 {name} 플러그인이 없습니다.")
+        raise UsageError(t("rs.plugin_missing", market=market, name=name))
     for key in ("headersHelper",):
         if key in entry:
-            plan.notes.append(f"항목에 {key}가 있습니다(받을 때 명령을 실행할 수 있음): {entry[key]}")
+            plan.notes.append(t("rs.entry_key", key=key, value=entry[key]))
     src = entry.get("source")
-    plugin_root = (manifest.get("metadata") or {}).get("pluginRoot", "")
+    metadata = manifest.get("metadata")
+    plugin_root = metadata.get("pluginRoot") if isinstance(metadata, dict) else ""
+    plugin_root = plugin_root if isinstance(plugin_root, str) else ""
     if isinstance(src, str):
-        rel = src if src.startswith(("./", ".")) else f"{plugin_root.rstrip('/')}/{src}"
+        # without a pluginRoot a bare "plugins/x" is relative to the marketplace root
+        rel = src if src.startswith(".") or not plugin_root else f"{plugin_root.rstrip('/')}/{src}"
         target = (root / rel).resolve()
         if root.resolve() not in target.parents and target != root.resolve():
-            raise UsageError(f"상대 경로가 마켓플레이스 밖을 가리킵니다: {src}")
+            raise UsageError(t("rs.rel_outside", src=src))
         plan.method, plan.local = "local", str(target)
-        plan.notes.append("마켓플레이스 사본 안의 폴더를 그대로 검사했습니다. 마켓플레이스를 갱신하면 다시 검사하세요.")
+        plan.notes.append(t("rs.scanned_in_place"))
         return plan
     if not isinstance(src, dict):
-        raise UsageError(f"알 수 없는 source 형식: {src!r}")
+        raise UsageError(t("rs.unknown_source", src=repr(src)))
     kind = src.get("source")
-    plan.ref, plan.sha = src.get("ref", ""), src.get("sha", "")
+    plan.ref, plan.sha = check_ref(src.get("ref") or ""), check_ref(src.get("sha") or "")
     if kind == "github":
-        plan.url = f"https://github.com/{src.get('repo', '')}.git"
+        repo = src.get("repo")
+        if not isinstance(repo, str) or not re.fullmatch(r"[\w.-]+/[\w.-]+", repo):
+            raise UsageError(t("rs.unknown_source", src=repr(src)))
+        plan.url = f"https://github.com/{repo}.git"
     elif kind == "url":
-        plan.url = check_git_url(src.get("url", ""))
+        plan.url = check_git_url(src.get("url") or "")
     elif kind == "git-subdir":
-        u = src.get("url", "")
-        plan.url = github_shorthand(u)[0] if github_shorthand(u) and "://" not in u else check_git_url(u)
-        plan.subpath = src.get("path", "")
+        u = src.get("url") or ""
+        short = github_shorthand(u) if isinstance(u, str) and "://" not in u else None
+        plan.url = short[0] if short else check_git_url(u)
+        plan.subpath = check_subpath(src.get("path") or "")
     elif kind == "command":
         plan.method = "none"
-        plan.unscanned_reason = f"설치할 때 이 셸 명령을 사용자 권한으로 실행합니다. 명령을 직접 확인하세요: {src.get('command', '')}"
+        plan.unscanned_reason = t("rs.command_source", command=src.get("command", ""))
     else:
         plan.method = "none"
-        plan.unscanned_reason = f"{kind} 소스는 아직 지원하지 않습니다(git이 아닌 다운로드). 직접 받아 skill_guard.py로 검사하세요."
-    if plan.method == "git" and not SHA_RE.match(plan.sha or ""):
-        plan.notes.append("마켓플레이스 항목에 커밋 sha가 고정돼 있지 않습니다. 설치 때 다시 받으면 검사한 내용과 다를 수 있습니다.")
+        plan.unscanned_reason = t("rs.unsupported_kind", kind=kind)
+    if plan.method == "git" and not SHA_RE.match(plan.sha.lower()):
+        plan.notes.append(t("rs.not_pinned"))
     return plan
 
 
@@ -204,6 +253,8 @@ def _rmtree(path):
 def git_fetch(url, ref, sha, dest: Path, allow_file=False):
     """Shallow-fetch one commit into dest. Returns (commit sha, symlink paths)."""
     check_git_url(url, allow_file)
+    check_ref(ref)
+    check_ref(sha)
     empty_hooks = tempfile.mkdtemp(prefix="sg-nohooks-")
     env = dict(os.environ, GIT_TERMINAL_PROMPT="0", GCM_INTERACTIVE="never", GIT_LFS_SKIP_SMUDGE="1")
     base = ["git", "-c", "credential.helper=", "-c", "protocol.ext.allow=never",
@@ -215,7 +266,7 @@ def git_fetch(url, ref, sha, dest: Path, allow_file=False):
         r = subprocess.run(base + list(args), cwd=cwd, env=env, capture_output=True, text=True,
                            encoding="utf-8", errors="replace", timeout=180)
         if r.returncode != 0:
-            raise RuntimeError(f"git {' '.join(args[:2])} 실패: {r.stderr.strip()[:300]}")
+            raise FetchError(t("rs.git_failed", args=args[0], err=r.stderr.strip()[:300]))
         return r.stdout
 
     try:
@@ -223,7 +274,7 @@ def git_fetch(url, ref, sha, dest: Path, allow_file=False):
         git("init", "-q", str(dest))
         git("remote", "add", "origin", url, cwd=dest)
         want = sha or ref or "HEAD"
-        git("fetch", "-q", "--depth", "1", "--no-tags", "origin", want, cwd=dest)
+        git("fetch", "-q", "--depth", "1", "--no-tags", "--", "origin", want, cwd=dest)
         git("checkout", "-q", "FETCH_HEAD", cwd=dest)
         head = git("rev-parse", "HEAD", cwd=dest).strip()
         links = [line.split("\t", 1)[1] for line in git("ls-tree", "-r", "HEAD", cwd=dest).splitlines()
@@ -240,28 +291,52 @@ def slug(text):
 # ---------- run ----------
 
 def install_hints(plan, scan_dir: Path, store_dir: Path | None):
+    # Folder names come from the fetched repository and end up in a command the user pastes:
+    # single quotes only (PowerShell expands $(...) inside double quotes), and no command at all
+    # for a name outside SAFE_NAME.
     hints = []
     if plan.kind == "skills":
-        skills = sorted({p.parent for p in scan_dir.rglob("SKILL.md") if ".git" not in p.parts})
+        skills = sorted({p.parent for p in scan_dir.rglob("SKILL.md") if ".git" not in p.relative_to(scan_dir).parts})
         for d in skills[:10]:
-            hints.append(f'Copy-Item -Recurse "{d}" "$HOME\\.claude\\skills\\{d.name}"')
+            parts = d.relative_to(scan_dir).parts
+            if parts:
+                name = d.name
+            elif plan.method == "git" and not plan.subpath:  # SKILL.md at the repository root: the folder is "repo"
+                name = slug(re.sub(r"\.git$", "", plan.url.rstrip("/").rsplit("/", 1)[-1]))
+            else:
+                name = scan_dir.name
+            quoted = ps_quote(d)
+            if (quoted is None or not all(SAFE_NAME.fullmatch(x) for x in parts) or not SAFE_NAME.fullmatch(name)
+                    or not name.strip(".")):
+                hints.append(t("rs.unsafe_name", name=skill_guard.clean(name)))
+                continue
+            hints.append(f"Copy-Item -Recurse -LiteralPath {quoted} -Destination (Join-Path $HOME '.claude\\skills\\{name}')")
+            if (d / ".git").exists():
+                hints.append(t("rs.hint_root_git"))
         if not skills:
-            hints.append("SKILL.md가 있는 폴더를 찾지 못했습니다.")
+            hints.append(t("rs.no_skill_md"))
     elif plan.kind == "marketplace":
-        hints.append(f'claude plugin marketplace add "{scan_dir}"')
-        hints.append("로컬 폴더로 추가하면 상대 경로 플러그인은 이 사본에서 그대로 불러옵니다. 원격 소스 플러그인은 설치 전에 plugin 검사를 따로 하세요.")
+        quoted = ps_quote(scan_dir)
+        hints.append(f"claude plugin marketplace add {quoted}" if quoted
+                     else t("rs.unsafe_name", name=skill_guard.clean(scan_dir)))
+        hints.append(t("rs.hint_market_local"))
     elif plan.kind == "plugin" and plan.method == "git" and store_dir is not None:
         market = f"sg-{slug(plan.name)}"
         mdir = store_dir / ".claude-plugin"
         mdir.mkdir(exist_ok=True)
-        rel = "./repo" + (f"/{plan.subpath.strip('/')}" if plan.subpath else "")
+        sub = check_subpath(plan.subpath)
+        rel = "./repo" + (f"/{sub}" if sub else "")
         (mdir / "marketplace.json").write_text(json.dumps({
             "name": market, "owner": {"name": "skill-guard (local scanned copy)"},
             "plugins": [{"name": plan.name, "source": rel, "description": f"Scanned copy of {plan.spec}"}],
         }, ensure_ascii=False, indent=2), encoding="utf-8")
-        hints.append(f'claude plugin marketplace add "{store_dir}"')
-        hints.append(f"claude plugin install {plan.name}@{market}")
-        hints.append("검사한 이 사본으로 설치합니다. 원래 마켓플레이스로 설치하면 다시 받은 내용이 들어갑니다.")
+        quoted = ps_quote(store_dir)
+        if quoted and SAFE_NAME.fullmatch(plan.name):
+            hints.append(f"claude plugin marketplace add {quoted}")
+            hints.append(f"claude plugin install {plan.name}@{market}")
+            hints.append(t("rs.hint_scanned_copy"))
+        else:
+            hints.append(t("rs.unsafe_name", name=skill_guard.clean(plan.name)))
     elif plan.kind == "plugin":
         hints.append(f"claude plugin install {plan.spec}")
     return hints
@@ -272,18 +347,21 @@ def marketplace_overview(scan_dir: Path):
     mfile = scan_dir / ".claude-plugin" / "marketplace.json"
     try:
         manifest = json.loads(mfile.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return ["marketplace.json이 없거나 읽지 못했습니다."]
+    except (OSError, ValueError, RecursionError):
+        manifest = None
+    plugins = manifest.get("plugins", []) if isinstance(manifest, dict) else None
+    if not isinstance(plugins, list):
+        return [t("rs.no_market_json")]
     remote, commands = [], []
-    for e in manifest.get("plugins", []):
-        src = e.get("source")
+    for e in plugins:
+        src = e.get("source") if isinstance(e, dict) else None
         if isinstance(src, dict):
             if src.get("source") == "command":
                 commands.append(f"{e.get('name')}: {src.get('command')}")
             else:
                 remote.append(e.get("name"))
-    out = [f"플러그인 {len(manifest.get('plugins', []))}개 중 원격 소스 {len(remote)}개(이 검사에 포함 안 됨, 설치 전 plugin 검사 필요)."]
-    out += [f"설치 때 셸 명령을 실행하는 항목: {c}" for c in commands]
+    out = [t("rs.market_overview", total=len(plugins), remote=len(remote))]
+    out += [t("rs.market_command", entry=c) for c in commands]
     return out
 
 
@@ -293,17 +371,22 @@ def run(plan: Plan, allow_file=False, store=STORE):
         res.update(verdict="UNSCANNED", reason=plan.unscanned_reason)
         return res
     store_dir = None
+    sha_mismatch = False
     if plan.method == "local":
         scan_dir = Path(plan.local)
         if not scan_dir.is_dir():
-            raise UsageError(f"폴더가 없습니다: {scan_dir}")
+            raise UsageError(t("rs.no_folder", path=scan_dir))
         res["commit"] = ""
         links = []
     else:
+        pinned = check_ref(plan.sha)
+        if re.fullmatch(r"[0-9A-Fa-f]{40}", pinned):
+            pinned = pinned.lower()  # the same commit, however it is written
+        sub = check_subpath(plan.subpath)  # before anything is fetched
         store.mkdir(parents=True, exist_ok=True)
         tmp = Path(tempfile.mkdtemp(prefix="fetch-", dir=store))
         try:
-            head, links = git_fetch(plan.url, plan.ref, plan.sha, tmp / "repo", allow_file)
+            head, links = git_fetch(plan.url, plan.ref, pinned, tmp / "repo", allow_file)
         except Exception:
             _rmtree(tmp)
             raise
@@ -312,20 +395,24 @@ def run(plan: Plan, allow_file=False, store=STORE):
             _rmtree(store_dir)
         tmp.rename(store_dir)
         res["commit"] = head
-        if plan.sha and head != plan.sha:
-            res["notes"].append(f"고정된 sha({plan.sha[:12]})와 받은 커밋({head[:12]})이 다릅니다.")
-        elif plan.kind == "plugin" and SHA_RE.match(plan.sha or ""):
-            res["notes"].append(f"마켓플레이스 항목이 이 커밋에 고정돼 있어 원래 명령(claude plugin install {plan.spec})으로 설치해도 같은 내용이 들어갑니다(항목이 바뀌지 않는 한).")
-        scan_dir = store_dir / "repo" / plan.subpath if plan.subpath else store_dir / "repo"
+        if pinned and head != pinned:
+            sha_mismatch = True
+            res["notes"].append(t("rs.sha_mismatch", pinned=pinned[:12], head=head[:12]))
+        elif plan.kind == "plugin" and SHA_RE.match(pinned):
+            res["notes"].append(t("rs.pinned_same", spec=plan.spec))
+        repo = (store_dir / "repo").resolve()
+        scan_dir = (repo / sub).resolve() if sub else repo
+        if scan_dir != repo and repo not in scan_dir.parents:
+            raise UsageError(t("rs.subpath_outside", path=plan.subpath))
         if not scan_dir.is_dir():
-            raise UsageError(f"리포 안에 {plan.subpath} 폴더가 없습니다.")
+            raise UsageError(t("rs.no_subpath", path=plan.subpath))
     report = skill_guard.result(scan_dir)
     for link in links:
         report["findings"].append({"level": "WARN", "rule": "SYMLINK", "label": "ATLAS T0010", "where": f"{link}:0",
-                                   "why": "리포에 심볼릭 링크로 저장된 항목(폴더 밖을 가리킬 수 있다)", "detail": ""})
+                                   "why": t("why.SYMLINK.repo"), "detail": ""})
         if report["verdict"] == "PASS":
             report["verdict"] = "WARN"
-    if any("다릅니다" in n for n in res["notes"]):
+    if sha_mismatch:
         report["verdict"] = "BLOCK"
     res.update(verdict=report["verdict"], scanned=str(scan_dir), findings=report["findings"], urls=report["urls"])
     if plan.kind == "marketplace":
@@ -335,19 +422,28 @@ def run(plan: Plan, allow_file=False, store=STORE):
 
 
 def build_plan(argv):
-    args = [a for a in argv if not a.startswith("--")]
-    opts = {a.split("=", 1)[0]: (a.split("=", 1)[1] if "=" in a else True) for a in argv if a.startswith("--")}
-    # support "--ref X" / "--path X" as two tokens
-    for key in ("--ref", "--path"):
-        if key in argv:
-            i = argv.index(key)
-            if i + 1 < len(argv):
-                opts[key] = argv[i + 1]
-                if argv[i + 1] in args:
-                    args.remove(argv[i + 1])
+    args, opts, i = [], {}, 0
+    while i < len(argv):
+        a = argv[i]
+        if a in ("--ref", "--path"):  # "--ref X": the next token is the value, whatever it looks like
+            if i + 1 >= len(argv):
+                raise UsageError(__doc__)
+            opts[a] = argv[i + 1]
+            i += 1
+        elif a.startswith(("--ref=", "--path=")):
+            opts[a.split("=", 1)[0]] = a.split("=", 1)[1]
+        elif a == "--json":
+            opts[a] = True
+        elif a.startswith("--"):
+            raise UsageError(__doc__)
+        else:
+            args.append(a)
+        i += 1
     if len(args) != 2:
         raise UsageError(__doc__)
     kind, spec = args
+    if kind != "git" and ("--ref" in opts or "--path" in opts):
+        raise UsageError(__doc__)  # an option that would be ignored is an error, not a silent no-op
     if kind == "plugin":
         return plan_plugin(spec), opts
     if kind == "marketplace":
@@ -360,35 +456,40 @@ def build_plan(argv):
 
 
 def main(argv):
+    skill_guard.utf8_output()
+    clean = skill_guard.clean  # notes and reasons quote text from the target
     try:
         plan, opts = build_plan(argv[1:])
         res = run(plan)
     except UsageError as e:
-        print(str(e), file=sys.stderr)
+        print("\n".join(clean(line) for line in str(e).split("\n")), file=sys.stderr)
         return 64
-    except (RuntimeError, subprocess.TimeoutExpired, OSError) as e:
-        print(f"받기 실패: {e}", file=sys.stderr)
+    except (FetchError, subprocess.TimeoutExpired, OSError) as e:
+        print(t("rs.fetch_failed", err=clean(e)[:400]), file=sys.stderr)
         return 65
+    except Exception as e:  # exit 1 would read as WARN: say that there is no verdict
+        print("remote_scan: " + t("sg.crash", err=f"{type(e).__name__}: {clean(e)[:200]}"), file=sys.stderr)
+        return 70
     if "--json" in opts:
         print(json.dumps(res, ensure_ascii=False, indent=2))
     else:
-        print(f"[{res['verdict']}] {res['kind']} {res['spec']}")
+        print(clean(f"[{res['verdict']}] {res['kind']} {res['spec']}"))
         if res.get("reason"):
-            print(f"  {res['reason']}")
+            print(clean(f"  {res['reason']}"))
         if res.get("commit"):
-            print(f"  커밋 {res['commit']}")
+            print(t("rs.commit", commit=res["commit"]))
         if res.get("scanned"):
-            print(f"  검사한 사본: {res['scanned']}")
+            print(clean(t("rs.scanned", path=res["scanned"])))
         for f in sorted(res.get("findings", []), key=lambda f: -skill_guard.RANK[f["level"]]):
             print(f"  {f['level']:5} {f['rule']:17} {f['where']:32} {f['why']}")
             if f["detail"]:
                 print(f"        └ {f['detail']}")
         for n in res["notes"]:
-            print(f"  참고: {n}")
+            print(clean(t("rs.note", note=n)))
         if res.get("install"):
-            print("  검사한 사본으로 설치:")
+            print(t("rs.install_from"))
             for h in res["install"]:
-                print(f"    {h}")
+                print(clean(f"    {h}"))
     return {"PASS": 0, "WARN": 1, "BLOCK": 2, "UNSCANNED": 3}[res["verdict"]]
 
 
