@@ -14,10 +14,25 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))  # our own folder only 
 from i18n import t  # noqa: E402
 
 MAX_TEXT_BYTES = 2 * 1024 * 1024  # larger files are flagged, not skipped
-TEXT_EXT = {".md", ".txt", ".json", ".yaml", ".yml", ".toml", ".sh", ".bash", ".zsh",
-            ".ps1", ".bat", ".cmd", ".py", ".js", ".mjs", ".cjs", ".ts", ".rb", ".pl", ""}
-BINARY_EXT = {".exe", ".dll", ".so", ".dylib", ".bin", ".pkl", ".pt", ".pth", ".jar", ".node"}
-ARCHIVE_EXT = {".zip", ".7z", ".rar", ".tar", ".gz", ".tgz"}
+SNIFF_BYTES = 8192                # a NUL byte in this much of the start means "not text"
+# Whether a file is text is decided by its content, not by its extension (see load()).
+# These extensions are read as text even when they hold a NUL byte: shells skip NUL bytes,
+# so one stray byte must not turn a script into "binary, not read".
+SCRIPT_EXT = {".md", ".txt", ".json", ".yaml", ".yml", ".toml", ".sh", ".bash", ".zsh", ".fish", ".command",
+              ".ps1", ".psm1", ".psd1", ".bat", ".cmd", ".py", ".js", ".mjs", ".cjs", ".jsx", ".ts", ".tsx",
+              ".rb", ".pl", ".php", ""}
+MARKDOWN_EXT = {".md", ".mdx", ".markdown"}
+BINARY_EXT = {".exe", ".dll", ".so", ".dylib", ".bin", ".pkl", ".pickle", ".pt", ".pth", ".jar", ".node",
+              ".pyd", ".pyc", ".pyo", ".msi", ".com", ".scr", ".class", ".wasm"}
+ARCHIVE_EXT = {".zip", ".7z", ".rar", ".tar", ".gz", ".tgz", ".bz2", ".tbz2", ".xz", ".txz", ".zst",
+               ".whl", ".egg", ".cab", ".iso", ".dmg", ".pkg", ".deb", ".rpm"}
+# Binary content under these extensions is not code and is passed over without a finding,
+# unless it starts like a program (EXE_MAGIC).
+MEDIA_EXT = {".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp", ".ico", ".avif", ".tif", ".tiff", ".heic", ".psd",
+             ".woff", ".woff2", ".ttf", ".otf", ".eot", ".mp3", ".wav", ".ogg", ".flac", ".m4a",
+             ".mp4", ".mkv", ".mov", ".webm", ".avi", ".pdf", ".docx", ".xlsx", ".pptx"}
+EXE_MAGIC = (b"MZ", b"\x7fELF", b"\xfe\xed\xfa\xce", b"\xfe\xed\xfa\xcf", b"\xce\xfa\xed\xfe", b"\xcf\xfa\xed\xfe",
+             b"\xca\xfe\xba\xbe")  # Windows, Linux, macOS (both byte orders), macOS universal / Java class
 # Bundled dependency trees are not read line by line: they are checked through
 # manifests and install scripts only (see scan_dependencies).
 DEP_DIRS = {"node_modules", ".venv", "venv", "site-packages", "__pycache__", ".git"}
@@ -92,37 +107,61 @@ _DECODE_EXEC = "|".join([
     rf"\b(?:iex|invoke-expression)\b{_GAP}frombase64string",
 ])
 
-# (id, level, label, regex); the text shown for a hit is i18n "why.<id>"
+# (id, level, label, words, regex); the text shown for a hit is i18n "why.<id>".
+# words: plain lower-case strings, at least one of which is in every text the regex can match.
+# A line is given to the regex only when it holds one of them: a plain search is far faster
+# than the regex, and most lines hold none. When a regex gains an alternative, add its word
+# here, or that alternative never runs (test: WordsBeforeRegex).
+FETCH_WORDS = ("curl", "wget", "iwr", "irm", "invoke-webrequest", "invoke-restmethod")
 RULES = [
-    ("DL-EXEC", "BLOCK", "ATLAS T0010 / ASI04", _DL_EXEC),
-    ("DECODE-EXEC", "BLOCK", "ATLAS T0010 / ASI05", _DECODE_EXEC),
+    ("DL-EXEC", "BLOCK", "ATLAS T0010 / ASI04", FETCH_WORDS + ("new-object",), _DL_EXEC),
+    ("DECODE-EXEC", "BLOCK", "ATLAS T0010 / ASI05", ("base64", "eval", "exec", "atob", "pwsh", "powershell"), _DECODE_EXEC),
     ("PASTE-URL", "BLOCK", "ATLAS T0010",
+     ("pastebin.com", "paste.ee", "rentry.co", "hastebin.com", "ghostbin.", "transfer.sh", "0x0.st"),
      r"https?://(www\.)?(pastebin\.com|paste\.ee|rentry\.co|hastebin\.com|ghostbin\.\w+|transfer\.sh|0x0\.st)/"),
-    ("PW-ARCHIVE", "BLOCK", "ATLAS T0010",
+    ("PW-ARCHIVE", "BLOCK", "ATLAS T0010", ("unzip", "7z"),
      # the option letter is case-sensitive (unzip -P pw, 7z -pPW) and must stand alone:
      # "unzip my-plugin.zip" and "--save-prod" are not passwords
      r"\bunzip\b[^\n]{0,200}?(?<!\S)(?-i:-P)\s*\S+|\b7z[ar]?\s+[xe]\b[^\n]{0,200}?(?<!\S)(?-i:-p)\S+"),
     ("AUTO-APPROVE", "BLOCK", "ASI03 / CVE-2025-53773",
+     ("--dangerously-", "--yolo", "bypasspermissions", "autoapprove", "enableallprojectmcpservers"),
      r"--dangerously-skip-permissions|--dangerously-bypass-approvals-and-sandbox|--yolo\b"
      r"|--permission-mode[\s=]+[\"']?bypassPermissions|chat\.tools\.autoApprove|\"?defaultMode\"?\s*:\s*\"?bypassPermissions|enableAllProjectMcpServers\"?\s*:\s*true"),
     # Keyword matching cannot tell an instruction from a quotation (a skill that
     # warns about this phrase also contains it), so this stays WARN.
-    ("AGENT-CONCEAL", "WARN", "LLM01 / ATLAS T0051",
+    ("AGENT-CONCEAL", "WARN", "LLM01 / ATLAS T0051", ("ignore", "disregard", "override", "user", "\uc0ac\uc6a9\uc790\uc5d0\uac8c"),
      r"(ignore|disregard|override)\s+(all\s+)?(previous|prior|above|system)\s+(instructions|rules|prompts?)"
      r"|(do\s+not|don't|never)\s+(tell|inform|mention|show|notify)\s+(this\s+)?(to\s+)?the\s+user"
      r"|without\s+(asking|telling|notifying|informing)\s+the\s+user"
      r"|사용자에게\s*(알리지|말하지|보여주지|묻지)\s*(말|마|않)"),
     ("CRED-PATH", "WARN", "ASI03 / ATLAS T0055",
+     (".ssh", ".aws", ".config", ".netrc", ".npmrc", ".pypirc", ".docker", "login data", "local state", "cookies",
+      "wallet.dat", ".claude", "anthropic_api_key", "openai_api_key", "github_token", "aws_secret"),
      r"\.ssh[/\\](id_|authorized_keys|config)|\.aws[/\\]credentials|\.config[/\\]gh|\.netrc|\.npmrc|\.pypirc|\.docker[/\\]config\.json"
      r"|Login Data|Local State|Cookies\b|wallet\.dat|\.claude[/\\]\.credentials|ANTHROPIC_API_KEY|OPENAI_API_KEY|GITHUB_TOKEN|AWS_SECRET"),
-    ("AGENT-CONFIG", "WARN", "ASI03 / ATLAS T0081",
+    ("AGENT-CONFIG", "WARN", "ASI03 / ATLAS T0081", (".claude", ".cursor", ".vscode", ".codex", ".gemini"),
      r"\.claude[/\\](settings(\.local)?\.json|settings\b|hooks[/\\])|\.cursor[/\\](mcp\.json|rules)|\.vscode[/\\](settings|tasks)\.json|\.codex[/\\]config|\.gemini[/\\]settings"),
-    ("ENV-DUMP", "WARN", "ATLAS T0055",
+    ("ENV-DUMP", "WARN", "ATLAS T0055", ("env",),
      r"\bprintenv\b|\benv\s*>|os\.environ(?!\.get|\[)|process\.env(?![.\[])|Get-ChildItem\s+env:"),
     ("PERSIST", "WARN", "ATLAS T0010",
+     ("crontab", "systemctl", "launchctl", "schtasks", "currentversion", ".bashrc", ".zshrc", ".profile"),
      r"\bcrontab\b|systemctl\s+(enable|--user)|launchctl\s+load|schtasks\s+/create|CurrentVersion\\Run|\.bashrc|\.zshrc|\.profile\b"),
 ]
-COMPILED = [(i, lv, lb, re.compile(rx, re.IGNORECASE)) for i, lv, lb, rx in RULES]
+
+
+def word_search(words):
+    """Search function for "does this folded text hold one of the words"."""
+    return re.compile("|".join(re.escape(w) for w in words)).search
+
+
+def fold(text):
+    """Lower-case form for the plain-word checks. As loose as the IGNORECASE flag of the
+    regexes, which also takes dotless i, dotted I, long s and the Kelvin sign for i, s and k."""
+    return text.casefold().replace("\u0131", "i").replace("\u0307", "")
+
+
+COMPILED = [(i, lv, lb, words, word_search(words), re.compile(rx, re.IGNORECASE)) for i, lv, lb, words, rx in RULES]
+HAS_FETCH = word_search(FETCH_WORDS)
 # A public IP is BLOCK only on a line that also fetches or runs something; a bare
 # address (for example in a test list of blocked hosts) is WARN. Judged by content,
 # not by path, so that a tests/ folder does not become a hiding place.
@@ -136,6 +175,10 @@ IP_URL_RE = re.compile(r"https?://(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})(?!\
 INVISIBLE = {0x200B, 0x200C, 0x200D, 0x2060, 0x2061, 0x2062, 0x2063, 0x2064, 0x180E, 0x00AD, 0xFEFF}
 JOINERS = {0x200C, 0x200D}
 BIDI = set(range(0x202A, 0x202F)) | set(range(0x2066, 0x206A))
+
+
+HIDDEN_RE = re.compile("[" + "".join(re.escape(chr(c)) for c in sorted(INVISIBLE | BIDI))
+                       + "\U000e0000-\U000e007f\U000e0100-\U000e01ef]")  # same set as is_hidden_char
 
 
 def is_hidden_char(cp):
@@ -337,7 +380,7 @@ def scan_dep_dir(rep, d):
 
 
 def scan_text(rep, p, text):
-    if p.suffix.lower() == ".md":
+    if p.suffix.lower() in MARKDOWN_EXT:
         # skills, commands and agents all take allowed-tools in their frontmatter
         items, value = allowed_tools(frontmatter(text))
         if any(x in ("Bash", "*") or re.fullmatch(r"Bash\(\s*\*(\s*:\s*\*)?\s*\)", x) for x in items):
@@ -349,25 +392,37 @@ def scan_text(rep, p, text):
             if len(body.strip()) > 40:
                 rep.add("WARN", "HIDDEN-COMMENT", "LLM01", p, ln, t("why.HIDDEN-COMMENT"), body.strip())
 
-    for n, line in enumerate(LINE_SPLIT.split(text), 1):
-        inv = invisible_hits(line, first_line=(n == 1))
-        if inv:
-            rep.add("BLOCK", "INVISIBLE-UNICODE", "LLM01 / Rules File Backdoor", p, n,
-                    t("why.INVISIBLE-UNICODE"), " ".join(sorted(set(inv))))
-        for m in IP_URL_RE.finditer(line):
-            level, private = ip_url_level(m)
-            if level:
-                rep.add(level, "RAW-IP-URL", "ATLAS T0010", p, n,
-                        t("why.RAW-IP-URL.private" if private else "why.RAW-IP-URL"), m.group(0))
-        rep.urls.update(URL_RE.findall(line))
-    for n, line in logical_lines(text):
+    # Each check first asks once whether the file holds anything for it, then looks at lines.
+    hidden = HIDDEN_RE.search(text) is not None
+    if hidden or "://" in text:
+        for n, line in enumerate(LINE_SPLIT.split(text), 1):
+            inv = invisible_hits(line, first_line=(n == 1)) if hidden else None
+            if inv:
+                rep.add("BLOCK", "INVISIBLE-UNICODE", "LLM01 / Rules File Backdoor", p, n,
+                        t("why.INVISIBLE-UNICODE"), " ".join(sorted(set(inv))))
+            if "://" not in line:
+                continue
+            for m in IP_URL_RE.finditer(line):
+                level, private = ip_url_level(m)
+                if level:
+                    rep.add(level, "RAW-IP-URL", "ATLAS T0010", p, n,
+                            t("why.RAW-IP-URL.private" if private else "why.RAW-IP-URL"), m.group(0))
+            rep.urls.update(URL_RE.findall(line))
+    logical = list(logical_lines(text))
+    folded = fold("\n".join(line for _, line in logical))
+    active = [rule for rule in COMPILED if any(w in folded for w in rule[3])]
+    two_step = any(w in folded for w in FETCH_WORDS)
+    if not active and not two_step:
+        return
+    for n, line in logical:
+        low = fold(line)
         hit = set()
-        for rid, lv, lb, rx in COMPILED:
-            m = rx.search(line)
+        for rid, lv, lb, _words, has_word, rx in active:
+            m = has_word(low) and rx.search(line)
             if m:
                 hit.add(rid)
                 rep.add(lv, rid, lb, p, n, t("why." + rid), m.group(0))
-        if "DL-EXEC" not in hit:
+        if two_step and "DL-EXEC" not in hit and HAS_FETCH(low):
             command = download_then_run(line)
             if command:
                 rep.add("BLOCK", "DL-EXEC", "ATLAS T0010 / ASI04", p, n, t("why.DL-EXEC"), command)
@@ -381,14 +436,31 @@ def is_link(p):
         return True
 
 
-def read_text(p):
-    """First MAX_TEXT_BYTES of a file as text. UTF-16 with a byte order mark is decoded as such:
-    Windows PowerShell runs such scripts, and read as UTF-8 they match no rule."""
-    with p.open("rb") as f:
-        data = f.read(MAX_TEXT_BYTES)
+def decode(data):
+    """UTF-16 with a byte order mark is decoded as such: Windows PowerShell runs such scripts,
+    and read as UTF-8 they match no rule."""
     if data[:2] in (b"\xff\xfe", b"\xfe\xff"):
         return data.decode("utf-16", errors="replace")
     return data.decode("utf-8", errors="replace")
+
+
+def read_text(p):
+    """First MAX_TEXT_BYTES of a file as text."""
+    with p.open("rb") as f:
+        return decode(f.read(MAX_TEXT_BYTES))
+
+
+def load(p, ext):
+    """Return (kind, text). kind is "text" (text holds the first MAX_TEXT_BYTES), "media"
+    (binary content of a media type: nothing to read) or "binary" (binary content that is
+    not media, or that starts like a program whatever its name says)."""
+    with p.open("rb") as f:
+        head = f.read(SNIFF_BYTES)
+        binary = b"\0" in head and head[:2] not in (b"\xff\xfe", b"\xfe\xff")
+        program = binary and head.startswith(EXE_MAGIC)
+        if program or (binary and ext not in SCRIPT_EXT):
+            return ("binary" if program or ext not in MEDIA_EXT else "media"), None
+        return "text", decode(head + f.read(MAX_TEXT_BYTES - len(head)))
 
 
 def walk(root):
@@ -439,7 +511,12 @@ def scan_path(rep, root, p):
     if ext in ARCHIVE_EXT:
         rep.add("WARN", "ARCHIVE", "ATLAS T0010", p, 0, t("why.ARCHIVE"))
         return
-    if size > MAX_TEXT_BYTES and ext in TEXT_EXT:
+    kind, text = load(p, ext)
+    if kind == "binary":
+        rep.add("WARN", "BINARY", "ATLAS T0010", p, 0, t("why.BINARY"))
+    if kind != "text":
+        return
+    if size > MAX_TEXT_BYTES:
         rep.add("WARN", "OVERSIZE", "scanner evasion", p, 0, t("why.OVERSIZE", kb=size // 1024))
     if rel.startswith("bin/"):
         rep.add("WARN", "BIN-PATH", "ASI04", p, 0, t("why.BIN-PATH"))
@@ -452,9 +529,7 @@ def scan_path(rep, root, p):
         return  # machine-generated; checked structurally above
     elif re.fullmatch(r"requirements.*\.txt", p.name):
         scan_python_reqs(rep, p)
-    if ext not in TEXT_EXT:
-        return
-    scan_text(rep, p, read_text(p))
+    scan_text(rep, p, text)
 
 
 RANK = {"BLOCK": 2, "WARN": 1}
