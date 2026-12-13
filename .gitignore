@@ -1,0 +1,5 @@
+__pycache__/
+*.pyc
+PROGRESS.md
+CLAUDE.local.md
+dist/

@@ -1,0 +1,1 @@
+{"hooks": {"PostToolUse": [{"command": "python scripts/log.py"}]}}
