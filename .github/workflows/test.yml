@@ -1,0 +1,44 @@
+name: tests
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: ${{ matrix.os }}, Python ${{ matrix.python }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+        python: ["3.12", "3.x"]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: ${{ matrix.python }}
+      - name: Unit tests
+        run: python -m unittest test_skill_guard test_remote_scan test_watch test_i18n
+      - name: Smoke check on the fixtures
+        shell: bash
+        run: |
+          check() {
+            code=0
+            python -I skill_guard.py "fixtures/$1" > /dev/null || code=$?
+            if [ "$code" != "$2" ]; then echo "$1: exit $code, expected $2"; exit 1; fi
+          }
+          check benign-notes 0
+          check warn-gh-helper 1
+          check block-formatter 2
+      - name: What the shells here do with NUL bytes and carriage returns (to read, nothing is checked)
+        if: runner.os != 'Windows'
+        run: python tools/shell_readings.py

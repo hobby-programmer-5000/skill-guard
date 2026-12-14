@@ -88,6 +88,9 @@ STRINGS = {
                            "ko": "렌더링되면 사람에게 안 보이는 주석 속 긴 글"},
     "why.INVISIBLE-UNICODE": {"en": "Invisible or bidirectional control characters",
                               "ko": "보이지 않는 문자·양방향 제어 문자"},
+    "why.INVISIBLE-UNICODE.name": {
+        "en": "Invisible or bidirectional control characters in the name (the name can be shown as another one)",
+        "ko": "이름에 보이지 않는 문자·양방향 제어 문자가 있다(다른 이름처럼 보일 수 있다)"},
     "why.RAW-IP-URL": {"en": "URL with an IP address instead of a domain", "ko": "도메인 대신 IP 주소를 쓴 URL"},
     "why.RAW-IP-URL.private": {"en": "URL with an IP address instead of a domain (private or link-local range)",
                                "ko": "도메인 대신 IP 주소를 쓴 URL (사설·링크 로컬 대역)"},
@@ -109,12 +112,15 @@ STRINGS = {
         "en": "Text file that holds NUL bytes (bash skips them and cmd ends the word there, so they can hide a word "
               "from a rule; read both ways)",
         "ko": "NUL 바이트가 든 텍스트 파일(bash는 건너뛰고 cmd는 거기서 단어를 끊으므로 규칙이 찾는 단어를 숨길 수 있다. 두 가지로 읽었다)"},
-    "why.MORE": {"en": "{n} more findings of this rule in this file are not listed",
-                 "ko": "이 파일에서 같은 규칙의 신호 {n}개를 더 찾았지만 목록에서 줄였다"},
+    "why.MORE": {
+        "en": "At least {n} more findings of this rule in this file are not listed (the code below changes when they change)",
+        "ko": "이 파일에서 같은 규칙의 신호를 {n}개 이상 더 찾았지만 목록에서 줄였다(줄인 신호가 바뀌면 아래 코드가 바뀐다)"},
     "why.UNREADABLE": {"en": "Could not be read or parsed, so it was not checked",
                        "ko": "읽거나 해석하지 못해 검사하지 못했다"},
     # ---- skill_guard: command line ----
     "sg.crash": {"en": "The scan failed, so there is no verdict: {err}", "ko": "검사가 실패해 판정이 없습니다: {err}"},
+    "sg.python": {"en": "Python 3.12 or later is needed (an older one follows Windows junctions)",
+                  "ko": "Python 3.12 이상이 필요합니다(그보다 낮으면 Windows 정션을 따라갑니다)"},
     "sg.urls": {"en": "  External addresses ({n}):", "ko": "  외부 주소 {n}개:"},
     "sg.pass": {"en": "  No signal matched. This is not a safety guarantee.", "ko": "  걸린 신호 없음. 안전 보장은 아님."},
     # ---- remote_scan ----
