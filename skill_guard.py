@@ -604,8 +604,10 @@ def scan_dep_dir(rep, d):
     """Bundled dependency tree: count entries, read only package manifests. Links are counted
     but not followed: a junction in node_modules could point anywhere on the disk."""
     files = 0
-    for _folder, dirs, names in d.walk():  # one listing per folder; links and junctions are not entered
+    for folder, dirs, names in d.walk():  # one listing per folder; links are not entered
         files += len(dirs) + len(names)
+        if sys.version_info < (3, 13):  # Path.walk() of 3.12 enters a Windows junction
+            dirs[:] = [name for name in dirs if not is_link(folder / name)]
     rep.add("WARN", "BUNDLED-DEPS", "ASI04", d, 0,
             t("why.BUNDLED-DEPS.npm" if d.name == "node_modules" else "why.BUNDLED-DEPS", files=files))
     if d.name != "node_modules":
@@ -735,8 +737,9 @@ def readings(pieces, seps):
     pieces, seps: the text cut at its line breaks.
 
     - NUL: removed (bash skips it, so "cu\0rl" runs curl; it also makes ASCII text in UTF-16
-      and UTF-32 read as itself) and as a space (cmd and PowerShell end the word there, so
-      "powershell\0x" runs powershell).
+      and UTF-32 read as itself), as a space (cmd and PowerShell end the word there, so
+      "powershell\0x" runs powershell), and as the end of the line (zsh drops what follows it
+      on that line, so "| python\0 3 -m json.tool" runs python on what was fetched).
     - A carriage return that no line feed follows: a line break (PowerShell), and removed (cmd,
       and bash on Windows, so "cu\rrl" runs curl). The joined line keeps the number of its
       first part.
@@ -745,6 +748,7 @@ def readings(pieces, seps):
     kinds = [[piece.replace("\0", "") for piece in pieces]]
     if any("\0" in piece for piece in pieces):
         kinds.append([piece.replace("\0", " ") for piece in pieces])
+        kinds.append([piece.split("\0", 1)[0] for piece in pieces])
     out = [list(enumerate(lines, 1)) for lines in kinds]
     if "\r" in seps:
         for lines in kinds:

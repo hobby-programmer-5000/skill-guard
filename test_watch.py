@@ -231,9 +231,13 @@ class WatchTest(unittest.TestCase):
             try:
                 (Path(tmp) / "a.txt").write_text("x", encoding="utf-8")
                 manifest = watch.tree_manifest(Path(tmp))
+                device = os.path.abspath(os.path.join(tmp, "con.zzz")).startswith("\\\\.\\")  # not on Windows 11
             finally:
                 os.remove(odd)
-        self.assertEqual(manifest["con.zzz"], "special")
+        if device:
+            self.assertEqual(manifest["con.zzz"], "special")
+        else:
+            self.assertEqual(len(manifest["con.zzz"]), 64)
         self.assertEqual(len(manifest["a.txt"]), 64)
 
     def test_odd_file_names_do_not_break_saving_or_output(self):
