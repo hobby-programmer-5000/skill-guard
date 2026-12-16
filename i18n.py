@@ -88,6 +88,8 @@ STRINGS = {
                            "ko": "렌더링되면 사람에게 안 보이는 주석 속 긴 글"},
     "why.INVISIBLE-UNICODE": {"en": "Invisible or bidirectional control characters",
                               "ko": "보이지 않는 문자·양방향 제어 문자"},
+    "why.INVISIBLE-UNICODE.named": {"en": "A zero-width character alone between quotes (code that names the character)",
+                                    "ko": "따옴표 사이에 폭 0 문자 하나만 있다(그 문자를 다루는 코드)"},
     "why.INVISIBLE-UNICODE.name": {
         "en": "Invisible or bidirectional control characters in the name (the name can be shown as another one)",
         "ko": "이름에 보이지 않는 문자·양방향 제어 문자가 있다(다른 이름처럼 보일 수 있다)"},

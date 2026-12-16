@@ -45,27 +45,39 @@ EXE_MAGIC = (b"MZ", b"\x7fELF", b"\xfe\xed\xfa\xce", b"\xfe\xed\xfa\xcf", b"\xce
 # Bundled dependency trees are not read line by line: they are checked through
 # manifests and install scripts only (see scan_dependencies).
 DEP_DIRS = {"node_modules", ".venv", "venv", "site-packages", "__pycache__", ".git"}
-NPM_INSTALL_HOOKS = ("preinstall", "install", "postinstall", "prepare")
+NPM_INSTALL_HOOKS = ("preinstall", "install", "postinstall", "prepare", "preprepare", "postprepare", "prepublish")
+# a dependency that does not come from the registry: a URL, a git host, a path, or "user/repo"
+NPM_OUTSIDE = re.compile(r"(git\+|git:|git@|ssh:|https?:|github:|gitlab:|bitbucket:|gist:|file:|link:|\.{0,2}/|~/|[\w-]+/[\w.-]+(#.{0,200})?$)")
+NPM_LOCK_SOURCE = re.compile(r"(git\+|git:|git@|ssh:|https?:|github:|file:|link:)")
 
 # Building blocks for the "fetch or decode, then run" rules.
 _FETCH = r"(?:curl|wget|iwr|irm|invoke-webrequest|invoke-restmethod)"
-_SH = r"(?:ba|z|da|k)?sh"
+_SH = r"(?:ba|z|da|k|fi|tc|c)?sh"
 _PS = r"(?:pwsh|powershell)(?:\.exe)?"
 # Every repeat that another repeat can follow is bounded. "(?:-\S+\s+)*" was not, and a
 # 16 KB line of "-curl|sudo " took 20 seconds (found in review, 2026-12-14).
-_WS = r"\s{1,100}"
-_WS0 = r"\s{0,100}"
-_SUDO = rf"(?:sudo{_WS}(?:-\S{{1,40}}{_WS}){{0,6}})?"
+# The "+" after the count takes the whole run and never gives part of it back. What follows a
+# run is never a space, so the matches are the same, and a "sudo" before 100 spaces is given
+# up after one try instead of a hundred.
+_WS = r"\s{1,100}+"
+_WS0 = r"\s{0,100}+"
+_SUDO = rf"(?:sudo{_WS}(?:(?:-[ug]{_WS}[\w.#-]{{1,40}}|-\S{{1,40}}){_WS}){{0,6}})?"  # -u name, -g name
 _FLAGS = rf"(?:-\w{{1,40}}{_WS}){{0,6}}"
 # An interpreter that reads its program from the pipe. `python -c ...`, `python -m
 # json.tool` and `node -e ...` only read the pipe as data, so a script interpreter
 # counts only when it is bare or followed by a lone `-`.
-_STDIN_RUN = (rf"(?:{_SH}\b|{_PS}\b|iex\b|invoke-expression\b"
-              r"|(?:python[\d.]*|node|perl|ruby|php)(?=\s*(?:-(?:\s|$)|$|[;&|)\"'`])))")
+# The interpreter may be written with its path (/bin/sh, /usr/bin/env bash) or behind a word
+# that only starts it. Python options that leave the program on the pipe (-u, -B, ...) may
+# come first; -c and -m do not, they make the pipe data.
+_PATH = r"(?:[~.]{0,2}/(?:[\w.~/-]{0,60}/)?)?"  # starts at a slash: an ordinary word is given up at once
+_WRAP = rf"(?:{_PATH}(?:env|command|exec|nohup|busybox){_WS})?"
+_STDIN_RUN = (rf"{_WRAP}{_PATH}(?:{_SH}\b|{_PS}\b|iex\b|invoke-expression\b"
+              rf"|(?:python[\d.]*(?:{_WS}-[uBEsSIOqvd]{{1,6}}){{0,3}}|node|perl|ruby|php)"
+              r"(?=\s*(?:-(?:\s|$)|$|\d?>|[;&|)\"'`])))")
 _PIPE_RUN = rf"\|{_WS0}{_SUDO}{_STDIN_RUN}"
 _DL_EXEC = "|".join([
     # bash <(curl ...), source <(curl ...)
-    rf"(?:^|[\s;&|(])(?:{_SH}|source|\.)\s+<\(\s*(?:curl|wget)\b",
+    rf"(?:^|[\s;&|(/\"'`\ufeff])(?:{_SH}|source|\.)\s+<\(\s*(?:curl|wget)\b",
     # sh -c "$(curl ...)", eval "$(curl ...)", python -c "`curl ...`"
     rf"\b(?:{_SH}|eval|python[\d.]*|node|{_PS}){_WS}{_FLAGS}[\"']?(?:\$\(|`)\s*(?:curl|wget)\b",
     # iex (iwr ...), iex (New-Object Net.WebClient).DownloadString(...)
@@ -88,8 +100,8 @@ SPLIT = {
         # base64 -d ... | sh
         (re.compile(r"\bbase64\s+(?:-d|--decode)\b", _IC),) + _PIPE,
         # powershell -enc <base64>, also /enc
-        (re.compile(rf"\b{_PS}\s", _IC), re.compile(r"[-/]e", _IC),
-         re.compile(rf"(?:-|(?<!\S)/)(?:{_ENC})\s+[\"']?[A-Za-z0-9+/=]{{16,}}", _IC)),
+        (re.compile(rf"\b{_PS}\s", _IC), re.compile(r"[-/\u2013\u2014\u2015]e", _IC),
+         re.compile(rf"(?:[-\u2013\u2014\u2015]|(?<!\S)/)(?:{_ENC})\s+[\"']?[A-Za-z0-9+/=]{{16,}}", _IC)),
         # iex ...FromBase64String(...)
         (re.compile(r"\b(?:iex|invoke-expression)\b", _IC), re.compile(r"frombase64string", _IC),
          re.compile(r"frombase64string", _IC)),
@@ -226,8 +238,15 @@ RULES = [
     ("ENV-DUMP", "WARN", "ATLAS T0055", ("env",),
      r"\bprintenv\b|\benv\s*>|os\.environ(?!\.get|\[)|process\.env(?![.\[])|Get-ChildItem\s+env:"),
     ("PERSIST", "WARN", "ATLAS T0010",
-     ("crontab", "systemctl", "launchctl", "schtasks", "currentversion", ".bashrc", ".zshrc", ".profile"),
-     r"\bcrontab\b|systemctl\s+(enable|--user)|launchctl\s+load|schtasks\s+/create|CurrentVersion\\Run|\.bashrc|\.zshrc|\.profile\b"),
+     ("crontab", "systemctl", "launchctl", "schtasks", "currentversion", ".bashrc", ".zshrc", ".profile", ".bash_profile",
+      ".bash_login", ".zprofile", ".zshenv", ".zlogin", "config.fish", "/etc/profile", "library/launch", "autostart", "startup",
+      "$profile"),
+     r"\bcrontab\b|systemctl\s+(enable|--user)|launchctl\s+(load|bootstrap)|schtasks\s+/create|CurrentVersion\\Run|\.bashrc|\.zshrc"
+     r"|\.(bash_profile|bash_login|zprofile|zshenv|zlogin)\b|config\.fish\b|/etc/profile\b|Library/Launch(Agents|Daemons)"
+     r"|\.config/autostart\b|Programs[/\\]Startup\b|shell:startup|\$PROFILE\b"
+     # ".profile" right after a name is a property in code (this.profile, 51 lines in two installed
+     # skills), not the file. After a shell variable ($H.profile) it is the file.
+     r"|(?<!\w)\.profile\b|\$\w{1,40}\.profile\b"),
 ]
 
 
@@ -256,7 +275,7 @@ IP_URL_RE = re.compile(r"https?://(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})(?!\
 # "format character" class also matches ordinary script marks such as U+0600.
 INVISIBLE = {0x200B, 0x200C, 0x200D, 0x2060, 0x2061, 0x2062, 0x2063, 0x2064, 0x180E, 0x00AD, 0xFEFF}
 JOINERS = {0x200C, 0x200D}
-BIDI = set(range(0x202A, 0x202F)) | set(range(0x2066, 0x206A))
+BIDI = set(range(0x202A, 0x202F)) | set(range(0x2066, 0x206A)) | {0x200E, 0x200F, 0x061C}  # controls and marks
 
 
 HIDDEN_RE = re.compile("[" + "".join(re.escape(chr(c)) for c in sorted(INVISIBLE | BIDI))
@@ -269,26 +288,74 @@ def is_hidden_char(cp):
             or 0xE0100 <= cp <= 0xE01EF)     # supplementary variation selectors (GlassWorm-style)
 
 
+def joining_script(cp):
+    return (0x0600 <= cp <= 0x08FF or 0xFB50 <= cp <= 0xFDFF or 0xFE70 <= cp <= 0xFEFE  # Arabic script
+            or 0x0900 <= cp <= 0x0DFF)                                                  # Indic scripts
+
+
 def joiner_ok(cp):
     """Scripts and symbols where ZWJ / ZWNJ are part of ordinary text. Hangul, CJK and Latin are not:
     there a joiner only splits a word so that a phrase rule misses it."""
-    return (0x0600 <= cp <= 0x08FF or 0xFB50 <= cp <= 0xFDFF or 0xFE70 <= cp <= 0xFEFE  # Arabic script
-            or 0x0900 <= cp <= 0x0DFF                                                   # Indic scripts
+    return (joining_script(cp)
             or 0x1F000 <= cp <= 0x1FAFF or 0x2600 <= cp <= 0x27BF                        # emoji and symbols
             or cp in (0xFE0F, 0x20E3))                                                  # emoji variation, keycap
 
 
-def invisible_hits(line, first_line=False):
-    out = []
+def joiner_at_edge(line, i):
+    """A joiner between a letter of a joining script and a blank or the end of the line: how
+    one form of an Arabic letter is written on its own (a table of letter forms). In a JSON
+    file the blank is written as an escape (backslash and t, n or r)."""
+    before, after = line[i - 1:i], line[i + 1:i + 2]
+    blank_before = before == "" or before.isspace() or line[max(i - 2, 0):i] in ESCAPED_BLANK
+    blank_after = after == "" or after.isspace() or line[i + 1:i + 3] in ESCAPED_BLANK
+    return (blank_before and after.isalpha() and joining_script(ord(after))
+            or blank_after and before.isalpha() and joining_script(ord(before)))
+
+
+ESCAPED_BLANK = ("\\t", "\\n", "\\r")
+
+
+QUOTES = "\"'`"
+
+
+def named_in_quotes(line, i):
+    """One zero-width character with a quote on each side, or after a backtick at the end of
+    the line: code that names the character it handles (SOFT_HYPHEN = "..."). Nothing can
+    hide there. Not for bidirectional controls: inside a string they reorder the line that
+    the reader sees."""
+    before, after = line[i - 1:i], line[i + 1:i + 2]
+    return before != "" and before in QUOTES and (after == before or (after == "" and before == "`"))
+
+
+def invisible_hits(line, first_line=False, named=None):
+    """Code points of the hidden characters in a line. named, when given, takes those that
+    stand alone between quotes (named_in_quotes) instead of the result."""
+    out, quoted, spots = [], [], []
     for i, ch in enumerate(line):
         cp = ord(ch)
         if cp == 0xFEFF and first_line and i == 0:
             continue  # byte order mark at file start
-        if cp in JOINERS and 0 < i < len(line) - 1 and joiner_ok(ord(line[i - 1])) and joiner_ok(ord(line[i + 1])):
-            continue  # joiner inside an emoji sequence or a script that needs it
+        if cp in JOINERS:
+            if 0 < i < len(line) - 1 and joiner_ok(ord(line[i - 1])) and joiner_ok(ord(line[i + 1])):
+                continue  # joiner inside an emoji sequence or a script that needs it
+            if joiner_at_edge(line, i):
+                continue
         if is_hidden_char(cp):
-            out.append(f"U+{cp:04X}")
+            if named is not None and cp in INVISIBLE and named_in_quotes(line, i):
+                quoted.append(f"U+{cp:04X}")
+                spots.append(i)
+            else:
+                out.append(f"U+{cp:04X}")
+    # Code names one or two characters on a line. More than that, or two that share a quote
+    # ("x"y"), is a run of hidden characters with quotes in it.
+    if len(spots) > MAX_NAMED or any(b - a == 2 for a, b in zip(spots, spots[1:])):
+        out += quoted
+    elif quoted:
+        named += quoted
     return out
+
+
+MAX_NAMED = 2
 
 
 MAX_JOIN = 32  # physical lines folded into one logical line at most
@@ -465,24 +532,53 @@ def split_tools(value):
     return items
 
 
+def loose_frontmatter(text):
+    """The block as a reader takes it that lets the closing "---" stand anywhere, for example
+    after a space: from the line after the opening "---" to the next "---". Used when
+    frontmatter() finds no block."""
+    body = text[1:] if text[:1] == "\ufeff" else text
+    if not body.startswith("---"):
+        return ""
+    first = body.find("\n")
+    end = body.find("---", first + 1) if first != -1 else -1
+    return body[first + 1:end] if end != -1 else ""
+
+
+_TOOLS_KEY = re.compile(r"\s*[\"']?allowed-tools[\"']?\s*:\s*(.*)$")
+_ITEM = re.compile(r"\s*-\s+(.*)$")
+_KEY = re.compile(r"\s*[\"']?[\w.-]{1,100}[\"']?\s*:(?:\s|$)")
+
+
 def allowed_tools(fm):
-    """(items, value as written) of the allowed-tools key: "a, b", "a b", "[a, b]" or a YAML list."""
+    """(items, value as written) of the allowed-tools key: "a, b", "a b", "[a, b]" or a YAML list.
+
+    The value may go on in the lines below the key: a block list (with comment lines, blank
+    lines and a comment after an item), a flow list that closes on a later line, or plain
+    text on the next line. Those lines are read up to the next key."""
     lines = LINE_SPLIT.split(fm)
     for i, line in enumerate(lines):
-        m = re.match(r"\s*allowed-tools\s*:\s*(.*)$", line)
+        m = _TOOLS_KEY.match(line)
         if not m:
             continue
         value = m.group(1).strip()
-        if value:
-            items = split_tools(value.strip("[]"))
-        else:
-            items = []
+        items = split_tools(value.strip("[]")) if value else []
+        if not value or value.startswith("#") or (value.startswith("[") and "]" not in value):
+            below = []
             for nxt in lines[i + 1:]:
-                item = re.match(r"\s*-\s+(.*)$", nxt)
-                if not item:
+                text = nxt.strip()
+                if not text or text.startswith("#"):
+                    continue
+                item = _ITEM.match(nxt)
+                if item:
+                    below.append(item.group(1).split(" #", 1)[0])
+                elif _KEY.match(nxt):
                     break
-                items.append(item.group(1))
-            value = ", ".join(x.strip() for x in items)
+                else:
+                    below += dict.fromkeys(split_tools(text.split(" #", 1)[0].strip("[], ")))  # both readings give the same here
+                    if "]" in text:
+                        break
+            value = (value + " " if value else "") + ", ".join(x.strip() for x in below)
+            items += below
         return [x.strip().strip("\"'") for x in items if x.strip()], value
     return [], ""
 
@@ -563,11 +659,11 @@ def scan_npm_manifest(rep, p, bundled):
                 rep.add("WARN", "INSTALL-SCRIPT", "ASI04 / Shai-Hulud", p, 0,
                         t("why.INSTALL-SCRIPT.bundled" if bundled else "why.INSTALL-SCRIPT", hook=hook),
                         scripts[hook])
-    for key in ("dependencies", "devDependencies", "optionalDependencies"):
+    for key in ("dependencies", "devDependencies", "optionalDependencies", "peerDependencies"):
         deps = data.get(key) or {}
         if isinstance(deps, dict):
             for name, spec in deps.items():
-                if isinstance(spec, str) and re.match(r"(git\+|git:|https?:|github:|file:|[\w-]+/[\w.-]+$)", spec):
+                if isinstance(spec, str) and NPM_OUTSIDE.match(spec):
                     rep.add("WARN", "NONREGISTRY-DEP", "ASI04", p, 0, t("why.NONREGISTRY-DEP.npm"), f"{name}: {spec}")
 
 
@@ -589,6 +685,10 @@ def scan_lockfile(rep, p):
                 url = info.get("resolved")
                 if isinstance(url, str) and not url.startswith("https://registry.npmjs.org/"):
                     odd.add(url)
+                # version 1 writes a git, URL or file source into "version" and has no "resolved" for it
+                version = info.get("version")
+                if isinstance(version, str) and NPM_LOCK_SOURCE.match(version) and not version.startswith("https://registry.npmjs.org/"):
+                    odd.add(version)
                 todo.append(info.get("dependencies"))
     for url in sorted(odd)[:5]:
         rep.add("WARN", "NONREGISTRY-DEP", "ASI04", p, 0, t("why.NONREGISTRY-DEP.lock"), url)
@@ -603,20 +703,18 @@ def scan_python_reqs(rep, p, lines):
 def scan_dep_dir(rep, d):
     """Bundled dependency tree: count entries, read only package manifests. Links are counted
     but not followed: a junction in node_modules could point anywhere on the disk."""
-    files = 0
+    files, manifests, npm = 0, [], d.name == "node_modules"
     for folder, dirs, names in d.walk():  # one listing per folder; links are not entered
         files += len(dirs) + len(names)
         if sys.version_info < (3, 13):  # Path.walk() of 3.12 enters a Windows junction
             dirs[:] = [name for name in dirs if not is_link(folder / name)]
+        # the manifest of every package, also of one nested in another: node_modules/a/node_modules/b
+        up = folder.parent
+        if npm and folder != d and (up.name == "node_modules" or (up.name.startswith("@") and up.parent.name == "node_modules")):
+            manifests += [folder / name for name in names if name.lower() == "package.json"]
     rep.add("WARN", "BUNDLED-DEPS", "ASI04", d, 0,
-            t("why.BUNDLED-DEPS.npm" if d.name == "node_modules" else "why.BUNDLED-DEPS", files=files))
-    if d.name != "node_modules":
-        return
-    packages = []
-    for p in sorted(x for x in d.iterdir() if not is_link(x) and x.is_dir()):
-        packages += sorted(x for x in p.iterdir() if not is_link(x) and x.is_dir()) if p.name.startswith("@") else [p]
-    for package in packages:
-        manifest = package / "package.json"
+            t("why.BUNDLED-DEPS.npm" if npm else "why.BUNDLED-DEPS", files=files))
+    for manifest in sorted(manifests):
         if not is_link(manifest) and manifest.is_file():
             scan_npm_manifest(rep, manifest, bundled=True)
 
@@ -647,7 +745,7 @@ def scan_text(rep, p, lines, known=None):
     if p.suffix.lower() in MARKDOWN_EXT:
         # skills, commands and agents all take allowed-tools in their frontmatter
         text = whole = "\n".join([line for _, line in lines])
-        value = broad_tools(frontmatter(text))
+        value = broad_tools(frontmatter(text) or loose_frontmatter(text))
         if value is not None:
             rep.add("WARN", "BROAD-TOOLS", "ASI02", p, 1, t("why.BROAD-TOOLS"), value)
         at, seen = 0, 0
@@ -670,44 +768,84 @@ def scan_text(rep, p, lines, known=None):
     # Each check first asks once whether the text holds anything for it, then looks at lines.
     text = whole if whole is not None and fresh is lines else "\n".join([line for _, line in fresh])
     hidden = HIDDEN_RE.search(text) is not None
+    verbs = {}
     if hidden or "://" in text:
         for n, line in fresh:
-            inv = invisible_hits(line, first_line=(n == 1)) if hidden else None
+            named = []
+            inv = invisible_hits(line, first_line=(n == 1), named=named) if hidden else None
             if inv:
                 rep.add("BLOCK", "INVISIBLE-UNICODE", "LLM01 / Rules File Backdoor", p, n,
-                        t("why.INVISIBLE-UNICODE"), " ".join(sorted(set(inv))))
+                        t("why.INVISIBLE-UNICODE"), " ".join(sorted(set(inv + named))))
+            elif named:
+                rep.add("WARN", "INVISIBLE-UNICODE", "LLM01 / Rules File Backdoor", p, n,
+                        t("why.INVISIBLE-UNICODE.named"), " ".join(sorted(set(named))))
             if "://" not in line:
                 continue
             fetches = None
             for m in IP_URL_RE.finditer(line):
                 if fetches is None:  # on this line, or on the command that a continued line belongs to
-                    fetches = any(NET_VERB.search(part) for part in [line] + (groups[n][1] if n in groups else []))
+                    fetches = NET_VERB.search(line) is not None
+                    if not fetches and n in groups:
+                        start, parts = groups[n]
+                        if start not in verbs:  # once per group: 32 lines with an address each asked 32 times
+                            verbs[start] = any(NET_VERB.search(part) for part in parts)
+                        fetches = verbs[start]
                 level, private = ip_url_level(m, fetches)
                 if level:
                     rep.add(level, "RAW-IP-URL", "ATLAS T0010", p, n,
                             t("why.RAW-IP-URL.private" if private else "why.RAW-IP-URL"), m.group(0))
             rep.urls.update(URL_RE.findall(line))
-    folded = fold(text if fresh is lines and not groups else "\n".join([line for _, line in todo]))
+    source = text if fresh is lines and not groups else "\n".join([line for _, line in todo])
+    folded = fold(source)
+    if "\\u" in folded or "\\x" in folded:  # an escape can spell a letter of a word
+        folded += "\n" + fold(unescaped(source))
     active = [rule for rule in COMPILED if any(w in folded for w in rule[3])]
     two_step = any(w in folded for w in FETCH_WORDS)
     if not active and not two_step:
         return logical
     last, hit = 0, set()
     for n, line in todo:
-        low = fold(line)
         if n != last:  # the same number again is the second reading of a continued line
             last, hit = n, set()
+        forms = [(line, fold(line))]
+        if "\\" in line:  # as the program that reads the string gets it: sh -c \"$(...)\" in a hooks.json
+            plain = unescaped(line)
+            if plain != line:
+                forms.append((plain, fold(plain)))
         for rid, lv, lb, _words, has_word, rx in active:
-            found = rid not in hit and has_word(low) and first_match(rid, rx, line)
-            if found:
-                hit.add(rid)
-                rep.add(lv, rid, lb, p, n, t("why." + rid), found)
-        if two_step and "DL-EXEC" not in hit and HAS_FETCH(low):
-            command = download_then_run(line)
-            if command:
-                hit.add("DL-EXEC")
-                rep.add("BLOCK", "DL-EXEC", "ATLAS T0010 / ASI04", p, n, t("why.DL-EXEC"), command)
+            if rid in hit:
+                continue
+            for form, low in forms:
+                found = has_word(low) and first_match(rid, rx, form)
+                if found:
+                    hit.add(rid)
+                    rep.add(lv, rid, lb, p, n, t("why." + rid), found)
+                    break
+        if two_step and "DL-EXEC" not in hit:
+            for form, low in forms:
+                command = HAS_FETCH(low) and download_then_run(form)
+                if command:
+                    hit.add("DL-EXEC")
+                    rep.add("BLOCK", "DL-EXEC", "ATLAS T0010 / ASI04", p, n, t("why.DL-EXEC"), command)
+                    break
     return logical
+
+
+ESCAPED = re.compile(r"\\(?:u([0-9a-fA-F]{4})|x([0-9a-fA-F]{2})|([\"'/\\]))")
+
+
+def _plain(m):
+    if m.group(3) is not None:
+        return m.group(3)
+    cp = int(m.group(1) or m.group(2), 16)
+    return chr(cp) if cp >= 0x20 else " "
+
+
+def unescaped(text):
+    """The text with the escapes of a JSON or script string undone: a backslash before a
+    quote, a slash or a backslash, and \\u0041 or \\x41 for a character. A command written
+    in hooks.json reaches the shell without them."""
+    return ESCAPED.sub(_plain, text)
 
 
 def is_link(p):
