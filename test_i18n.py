@@ -13,7 +13,7 @@ import skill_guard as sg
 
 HERE = Path(__file__).parent
 HANGUL = re.compile("[가-힣]")
-SOURCES = ("skill_guard.py", "remote_scan.py", "watch.py")
+SOURCES = ("skill_guard.py", "remote_scan.py", "watch.py", "intel.py")
 
 
 def placeholders(text):

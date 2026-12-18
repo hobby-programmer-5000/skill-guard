@@ -28,13 +28,14 @@ Skills, plugins and MCP servers written by other people run inside a coding agen
 
 ## What it does
 
-Three scripts and one file of output strings, Python standard library only.
+Four scripts and one file of output strings, Python standard library only.
 
 | Script | Job |
 |---|---|
 | `skill_guard.py` | Scans one folder. Reads files only. |
 | `remote_scan.py` | Fetches what a remote install would download (git only), scans it and keeps the scanned copy so the install can use that exact copy. |
 | `watch.py` | Records installed skills, plugins, marketplace entries, MCP server config, security-related settings and hook scripts as a baseline, then reports what changed and rescans it. |
+| `intel.py` | Builds an inert sample of each published attack technique recorded in `techniques/` and reports which ones the scanner catches. |
 
 ### Rules
 
@@ -81,6 +82,7 @@ Read these before trusting a result.
 - `HIDDEN-COMMENT` reads HTML comments only. Other Markdown that is not rendered (`<?x … ?>`, `[//]: # (…)`) is not flagged.
 - NTFS alternate data streams (`notes.md:run.sh`) are not scanned.
 - `watch.py` does not look inside folders named `.git`, `__pycache__` or `.trash`, and ignores the `.in_use/<pid>` marker files that Claude Code writes.
+- **`intel.py` knows only the techniques that have an entry**, and `CAUGHT` is about the sample in the entry: the same technique written another way may pass.
 - Nothing is executed, so behavior that only shows at run time is out of scope. This includes the tool descriptions an MCP server returns while running.
 - `remote_scan.py` fetches git sources only. `npm`, archive, direct-download and `command` sources are reported as `UNSCANNED` and are not fetched.
 - A zip made on a Mac holds a `._name` file next to each file. Those are binary and are reported as `NUL-BYTE` or `BINARY`, one finding each.
@@ -120,6 +122,12 @@ python -I watch.py list
 
 Exit code for `check`: 0 no change, 1 changed or removed, 2 changed with a new `BLOCK` finding, a new install-time command or a scan that failed. The baseline is stored in `~/.skill-guard/baseline.json`. For MCP servers and settings it stores one hash per field, never the values. After a rule change, run `baseline --force` so that stored findings match the new rules.
 
+```
+python -I intel.py [--json]
+```
+
+Checks that the scanner catches the published techniques recorded in `techniques/`. Each entry holds an inert sample of one technique. The script builds each sample in a temporary folder, scans it and compares the verdict with the one the entry asks for: `CAUGHT`, `GAP` (a known gap), `LOST` (it was caught before), `FIXED` (marked as a gap, caught now) or `SKIPPED` (a link of the sample cannot be made on this account). Exit code: 0 everything is caught, 1 there is a `GAP`, `FIXED` or `SKIPPED`, 2 there is a `LOST`, 64 usage or an entry that is not valid, 70 the check itself failed. `techniques/README.md` has the format of an entry and the procedure for adding new ones.
+
 ### Hooks
 
 I call these scripts from Claude Code hooks: a `PreToolUse` hook that scans a local folder when the agent tries to copy, move or link it into an agent folder, and `watch.py check --hook` at session start (always exit 0; if the check itself fails it says so in a message). The hook always asks the user and never decides on its own. The hook script is part of my own setup and is not in this repository.
@@ -130,7 +138,7 @@ I call these scripts from Claude Code hooks: a `PreToolUse` hook that scans a lo
 build.bat
 ```
 
-On Linux or macOS: `python3 -m unittest test_skill_guard test_remote_scan test_watch test_i18n`.
+On Linux or macOS: `python3 -m unittest test_skill_guard test_remote_scan test_watch test_i18n test_intel`.
 
 `build.bat` runs the unit tests, then checks that the three sample skills under `fixtures/` come out as `PASS`, `WARN` and `BLOCK`. The fixtures hold inert strings only (reserved addresses and `.invalid` names), and the fixture script is all comments. `fixtures/block-formatter` is written to look like a hostile skill: do not install it.
 
@@ -140,6 +148,8 @@ On Linux or macOS: `python3 -m unittest test_skill_guard test_remote_scan test_w
 skill_guard.py        scanner (reads only)
 remote_scan.py        git fetch + scan, the only file that touches the network
 watch.py              baseline and change detection
+intel.py              checks the scanner against the techniques in techniques/
+techniques/           one inert sample per published attack technique (data, not skills)
 i18n.py               output strings (en, ko)
 test_*.py             unit tests
 fixtures/             three sample skills with inert content
