@@ -771,7 +771,7 @@ class PublicReview(unittest.TestCase):
             with self.subTest(name=name):
                 t0 = time.process_time()
                 with TempSkill({"a.sh": line + "\n"}) as res:
-                    self.assertEqual(rules(res) & {"DL-EXEC", "DECODE-EXEC"}, set())
+                    self.assertEqual(rules(res) & {"DL-EXEC", "DECODE-EXEC", "AUTO-APPROVE"}, set())
                 self.assertLess(time.process_time() - t0, limit())
 
     def test_long_allowed_tools_list(self):
@@ -1065,6 +1065,13 @@ class SecondReview(unittest.TestCase):
             "one long line, four readings": ({"a.txt": "x\0y\rz\n" + "unzip " * 330_000 + "\n"}, {"NUL-BYTE"}),
             "groups split inside a word": ({"a.txt": ("unzip un\\\nzip " * 30 + "unzip\n") * 4_000}, set()),
             "long allowed-tools": ({"SKILL.md": "---\nallowed-tools: " + "a " * 900_000 + "\n---\n"}, set()),
+            # a setting with its value on the next line (split_settings)
+            "split setting, again and again": ({"a.txt": '"enabledMcpjsonServers":\n["a"]\n' * 60_000}, {"AUTO-APPROVE"}),
+            "keys and empty lines": ({"a.txt": ("enabledMcpjsonServers\n" + "\n" * 30) * 20_000}, set()),
+            "keys and lines of spaces": ({"a.txt": ("defaultMode:\n" + " " * 2_000 + "\n") * 900}, set()),
+            "keys on one line, then a value": ({"a.txt": "enabledMcpjsonServers " * 80_000 + ":\n[x]\n"}, {"AUTO-APPROVE"}),
+            "split settings, four readings": ({"a.txt": "x\0y\rz\n" + '"enableAllProjectMcpServers":\ntrue\n' * 25_000},
+                                              {"AUTO-APPROVE", "NUL-BYTE"}),
         }
         for name, (files, expected) in cases.items():
             with self.subTest(name=name):
@@ -1891,6 +1898,79 @@ class FourthReview(unittest.TestCase):
             self.assertIn("DL-EXEC", rules(res, "BLOCK"))
         with TempSkill({"a.sh": split(sg.MAX_JOIN + 1)}) as res:
             self.assertNotIn("DL-EXEC", rules(res))
+
+
+class FifthReview(unittest.TestCase):
+    """Defects found by the review of the change that added intel.py (2026-12-18). Each test
+    failed before the fix."""
+
+    K = '"enabledMcpjsonServers"'
+
+    @staticmethod
+    def found(body, name=".claude/settings.json"):
+        """(rule, level, line) of every finding for one file."""
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp) / name
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_bytes(body if isinstance(body, bytes) else body.encode("utf-8"))
+            return [(f["rule"], f["level"], f["where"].rsplit(":", 1)[1]) for f in sg.result(Path(tmp))["findings"]]
+
+    def test_a_setting_with_its_value_on_another_line(self):
+        # the program that reads the file takes the line break as a space: the file passed
+        K = self.K
+        cases = {
+            "value on the next line": "{\n  " + K + ':\n    ["linter"]\n}\n',
+            "colon on the next line": "{\n  " + K + '\n  : ["linter"]\n}\n',
+            "key, colon and value on three lines": "{\n" + K + '\n:\n["linter"]\n}\n',
+            "empty lines between": "{\n" + K + ':\n\n\n   \n["linter"]\n}\n',
+            "CR LF": "{\r\n" + K + ':\r\n["linter"]\r\n}\r\n',
+            "bracket, then the name": "{\n" + K + ':\n[\n"linter"\n]\n}\n',
+            "all servers": '{\n"enableAllProjectMcpServers":\n  true\n}\n',
+            "all servers, colon on the next line": '{\n"enableAllProjectMcpServers"\n\t: true\n}\n',
+            "permission mode": '{"permissions": {\n"defaultMode":\n"bypassPermissions"}}\n',
+            "other case": "{\n" + K.upper() + ':\n["linter"]\n}\n',
+            "more on the line of the key": '{\n"a": 1, ' + K + ':\n["linter"], "b": 2\n}\n',
+        }
+        for name, body in cases.items():
+            with self.subTest(name=name):
+                self.assertEqual(self.found(body), [("AUTO-APPROVE", "BLOCK", "2")])
+
+    def test_a_split_setting_is_one_finding(self):
+        # the line rule and the second look both see this line: one finding, not two
+        body = '{ "enableAllProjectMcpServers": true, ' + self.K + ':\n["a"] }\n'
+        self.assertEqual(self.found(body), [("AUTO-APPROVE", "BLOCK", "1")])
+        self.assertEqual(self.found("{\n" + self.K + ': ["a"]\n}\n'), [("AUTO-APPROVE", "BLOCK", "2")])
+
+    def test_a_split_setting_in_other_readings(self):
+        K = self.K
+        cases = {
+            "written by a script": ('printf "%s" "{\\"enabledMcpjsonServers\\":\n[\\"a\\"]}" > s.json\n', "setup.sh", "1"),
+            "an escape in the key": ('{\n"enabledMcpjson\\u0053ervers":\n["a"]\n}\n', "s.json", "2"),
+            "UTF-16": (("{\n" + K + ':\n["a"]\n}\n').encode("utf-16"), "s.json", "2"),
+            "a lone carriage return": ("{\r" + K + ':\r["a"]\r}\r', "s.json", "2"),
+            # the line between holds something in one reading and nothing in another
+            "a line that only one reading leaves empty": ("{\n" + K + ':\n\0x\n["a"]\n}\n', "setup.sh", "2"),
+        }
+        for name, (body, file, line) in cases.items():
+            with self.subTest(name=name):
+                self.assertIn(("AUTO-APPROVE", "BLOCK", line), self.found(body, file))
+
+    def test_every_setting_has_its_key(self):
+        # a setting that is added to the regex and not to the keys would get no second look
+        parts = sg._SETTING.split("|")
+        self.assertEqual(len(parts), len(sg.SETTING_KEYS))
+        for part, key in zip(parts, sg.SETTING_KEYS):
+            self.assertIn(key, part.lower())
+
+    def test_what_is_not_a_split_setting(self):
+        K = self.K
+        for body in ("{\n" + K + ":\n[]\n}\n", "{\n" + K + ":\n[\n]\n}\n", "{\n" + K + ':\n{"a": ["b"]}\n}\n',
+                     '{\n"enableAllProjectMcpServers":\n false\n}\n', '{\n"defaultMode":\n"acceptEdits"\n}\n',
+                     "The key enabledMcpjsonServers\nlists the servers that were approved.\n",
+                     "{\n" + K + ":\n", K + ": [],\n" + '"other": ["a"]\n',
+                     '"disabledMcpjsonServers":\n["a"]\n', K + ":\n\n" + '"other": true\n'):
+            with self.subTest(body=body):
+                self.assertEqual(self.found(body), [])
 
 
 if __name__ == "__main__":

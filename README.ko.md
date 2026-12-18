@@ -45,7 +45,7 @@
 |---|---|---|
 | BLOCK | `DL-EXEC` | 내려받은 내용을 바로 실행: `curl … \| sh`, `irm … \| iex`, `bash <(curl …)`, `sh -c "$(curl …)"`, 파일로 받아서 같은 줄에서 그 파일을 실행. 파이프 뒤 인터프리터를 경로로 쓰거나 실행만 맡는 낱말 뒤에 써도 봅니다(`| /bin/sh`, `| /usr/bin/env bash`, `| sudo -u root sh`). JSON이나 스크립트 문자열 안의 명령은 이스케이프를 푼 모습으로도 읽습니다(`hooks.json` 안의 `sh -c \"$(curl …)\"`, `c\u0075rl`). `\`, cmd의 `^`, PowerShell 백틱으로 이은 줄은 한 명령으로 읽습니다. |
 | BLOCK | `DECODE-EXEC` | 인코딩한 내용을 풀어서 실행: `base64 -d \| sh`, `exec(base64.b64decode(…))`, `powershell -enc …`(`-EncodedCommand`의 줄임꼴 전부, 값에 따옴표가 있어도, PowerShell이 대시로 받는 엔 대시·엠 대시·가로줄로 써도). |
-| BLOCK | `AUTO-APPROVE` | 권한 확인을 끔: `--dangerously-skip-permissions`, `--permission-mode bypassPermissions`, `--yolo`, 자동 승인 설정, 자기 프로젝트의 MCP 서버를 승인하는 설정 파일(`enableAllProjectMcpServers`, 또는 비어 있지 않은 목록의 `enabledMcpjsonServers`). |
+| BLOCK | `AUTO-APPROVE` | 권한 확인을 끔: `--dangerously-skip-permissions`, `--permission-mode bypassPermissions`, `--yolo`, 자동 승인 설정, 자기 프로젝트의 MCP 서버를 승인하는 설정 파일(`enableAllProjectMcpServers`, 또는 비어 있지 않은 목록의 `enabledMcpjsonServers`). `defaultMode`, `enableAllProjectMcpServers`, `enabledMcpjsonServers` 설정은 키와 콜론과 값이 두세 줄에 나뉘어 있어도 찾습니다. |
 | BLOCK | `INVISIBLE-UNICODE` | 폭 0 문자, 양방향 제어 문자, 방향 표시(U+200E, U+200F, U+061C), 태그 문자, 보조 변형 선택자. 결합자(joiner)는 이모지와 그것이 필요한 문자(아랍, 인도계) 안, 또는 그런 문자 한 글자와 공백 사이(글자 모양 표)에서만 허용합니다. 따옴표 사이에 폭 0 문자 하나만 있으면(`SOFT_HYPHEN = "…"`처럼 그 문자를 다루는 코드) BLOCK이 아니라 WARN입니다. 한 줄에 둘까지이고, 둘이 따옴표를 나눠 쓰면 안 됩니다. 양방향 제어 문자, 방향 표시, 태그 문자는 그 자리에서도 BLOCK입니다. 본문뿐 아니라 파일·폴더 이름도 보며, 이름에는 이 예외가 없습니다. |
 | BLOCK | `PASTE-URL` | paste·임시 파일 사이트에서 내용을 받음. |
 | BLOCK | `PW-ARCHIVE` | 암호 걸린 압축을 풂. |
@@ -78,6 +78,7 @@
 - `package-lock.json`(잠금 파일 버전 1–3)은 npm 레지스트리 밖에서 받는 패키지가 있는지만 확인합니다. 줄 단위 규칙은 적용하지 않습니다(`Package-Lock.json`처럼 다르게 쓴 이름에는 적용합니다).
 - 번들된 의존성 폴더는 줄 단위로 읽지 않습니다. `node_modules`는 모든 패키지의 매니페스트에서 설치 스크립트를 확인하고(다른 패키지 안에 든 패키지도 봅니다), `venv`, `.venv`, `site-packages`는 항목 수만 셉니다. 그 안의 링크와 정션은 따라가지 않습니다. 이름이 `.git`, `__pycache__`인 폴더는 건너뜁니다.
 - `AUTO-RUN`은 이름이 `hooks.json`, `.mcp.json`인 파일만 찾습니다. `plugin.json`이나 frontmatter 안에 선언한 훅·MCP 서버는 `AUTO-RUN`으로 표시하지 않습니다(줄 단위 규칙은 그 파일도 읽습니다).
+- `AUTO-APPROVE`는 설정을 설정 파일에 적힌 꼴(`"키": 값`)로 읽습니다. 그 설정을 써넣는 코드는 표시하지 않습니다. 예: 스크립트의 `cfg["enabledMcpjsonServers"] = ["x"]`, `jq '.enabledMcpjsonServers += ["x"]'`. 키가 있는 줄에서 열고 다음 줄에서 비운 채 닫은 목록은 표시합니다. 콜론 앞뒤의 공백이 100자를 넘으면 따라가지 않습니다.
 - `RAW-IP-URL`은 점으로 구분한 IPv4 주소만 잡습니다. IPv6, 십진수 표기, `user@host` 형식은 잡지 못합니다.
 - `watch.py`는 이름이 `.git`, `__pycache__`, `.trash`인 폴더 안을 보지 않고, Claude Code가 쓰는 `.in_use/<pid>` 표시 파일을 무시합니다.
 - **`intel.py`는 항목이 있는 기법만 압니다.** `CAUGHT`는 항목에 든 표본을 잡는다는 뜻이고, 같은 기법을 다르게 쓰면 통과할 수 있습니다.
