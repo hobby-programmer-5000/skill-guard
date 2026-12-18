@@ -1,5 +1,6 @@
 """Tests for intel. Run: python -m unittest test_intel -v"""
 import ast
+import errno
 import io
 import json
 import tempfile
@@ -198,7 +199,7 @@ class Status(unittest.TestCase):
 
         def build(item, root):
             if item["id"] == "odd":
-                raise OSError(36, "File name too long")
+                raise OSError(errno.ENAMETOOLONG, "File name too long")
             return real(item, root)
 
         with mock.patch.object(intel, "build", build):
@@ -245,8 +246,10 @@ class CommandLine(unittest.TestCase):
             self.assertEqual(run(folder)[0], 1)
 
     def test_what_the_system_said_is_shown(self):
-        with Folder({"sample": entry()}) as folder, \
-                mock.patch.object(intel, "build", side_effect=OSError(36, "File name too long\x1b[2J")):
+        # the number by its name: 36 is "name too long" on Linux only, and on macOS it is an error
+        # that Python raises as BlockingIOError, so the text had another name there (first macOS run)
+        said = OSError(errno.ENAMETOOLONG, "File name too long\x1b[2J")
+        with Folder({"sample": entry()}) as folder, mock.patch.object(intel, "build", side_effect=said):
             code, out, _ = run(folder)
             as_json = json.loads(run(folder, "--json")[1])
         self.assertEqual(code, 1)
