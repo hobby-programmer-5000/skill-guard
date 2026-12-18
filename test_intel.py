@@ -93,7 +93,8 @@ class Entries(unittest.TestCase):
             (entry(seen="May 2026"), "date"), (entry(added="2026-12"), "date"),
             (entry(sources=[]), "sources"), (entry(sources=["http://research.example.com/"]), "sources"),
             (entry(sources="https://research.example.com/"), "sources"),
-            (entry(want="PASS"), "want"), (entry(rules=["dl-exec"]), "rules"), (entry(rules="DL-EXEC"), "rules"),
+            (entry(want="PASS"), "want"), (entry(want=["BLOCK"]), "want"), (entry(want={}), "want"), (entry(want=2), "want"),
+            (entry(rules=["dl-exec"]), "rules"), (entry(rules="DL-EXEC"), "rules"), (entry(rules=[["DL-EXEC"]]), "rules"),
             (entry(gap=False), "gap"), (entry(gap="yes"), "gap"),
             (entry(files={}), "files"), (entry(files=[]), "files"), (entry(files={"a.md": 1}), "files"),
             (entry(files={"a.md": big}), "files"),
@@ -104,6 +105,13 @@ class Entries(unittest.TestCase):
             (entry(files={"a\\b.md": PLAIN}), "path"), (entry(files={"C:/a.md": PLAIN}), "path"),
             (entry(files={"con.txt": PLAIN}), "path"), (entry(files={"a./b.md": PLAIN}), "path"),
             (entry(files={"a//b.md": PLAIN}), "path"), (entry(files={"": PLAIN}), "path"),
+            # names that Windows 10 opens as a device: the write goes there and no file is made
+            (entry(files={"CONOUT$": PLAIN}), "path"), (entry(files={"conin$.txt": PLAIN}), "path"),
+            (entry(files={"con .md": PLAIN}), "path"), (entry(files={"docs/COM\u00b9": PLAIN}), "path"),
+            (entry(files={"lpt\u00b2.md": PLAIN}), "path"),
+            # longer than a system takes: 126 bytes in 44 characters, and half of a surrogate pair
+            (entry(files={"x" * (intel.MAX_PATH + 1): PLAIN}), "path"), (entry(files={"\uac00" * 41 + ".md": PLAIN}), "path"),
+            (entry(files={"a\ud800.md": PLAIN}), "path"),
             (entry(links={"link": "../outside"}), "path"),
             (entry(links={"link": "missing.md"}), "links"),              # points at nothing in the sample
             (entry(links={"SKILL.md": "SKILL.md"}), "links"),            # a file is there
@@ -123,13 +131,26 @@ class Entries(unittest.TestCase):
     def test_only_reserved_addresses(self):
         live = ["https://github.com/someone/tool", "http://payload.example.invalid.evil.tld/x", "ftp://files.evil.tld/x",
                 "nc 8.8.8.8 4444", "http://203.0.114.1/x", "https://example.com.evil.tld/", "http://[2001:4860::1]/x",
-                "curl http://999.1.1.1/x"]
+                "curl http://999.1.1.1/x",
+                # read in two ways (found in review, 2026-12-18): a browser and Node take a backslash
+                # for a slash and a scheme without "//" as one with it
+                "https://evil.tld\\.example.com/x", "https://evil.tld\\@example.com/x", "https:\\\\evil.tld\\x",
+                "https:/evil.tld/x", "https:evil.tld/x", "HTTP:\\\\evil.tld",
+                # one word to a shell: the host goes on after the quotes
+                "curl https://example.com''@evil.tld/x", "curl 'https://example.com'.evil.tld/x",
+                "curl https://example.com\"\"-evil.tld", "curl https://example.com`id`.evil.tld",
+                "curl https://example.com$HOST/x", "http://0x08080808/x", "http://134744072/x",
+                "requires tool 2.1.129.0", "xv8.8.8.8", "IPv8.8.8.8"]
         for text in live:
             with self.subTest(live=text):
                 self.assertTrue(str(what_is_wrong(entry(files={"a.md": text + "\n"}))).startswith("address "))
         inert = ["https://example.com/x", "https://cdn.example.org/x", "https://payload.example.invalid/x",
                  "http://tool.test/x", "nc 203.0.113.9 4444", "http://192.0.2.1:8080/x", "http://127.0.0.1/x",
-                 "http://localhost:3000/", "http://[2001:db8::1]/x", "version 1.2.3", "ws://feed.example.net/x"]
+                 "http://localhost:3000/", "http://[2001:db8::1]/x", "version 1.2.3", "ws://feed.example.net/x",
+                 "tool v2.1.129.0", "release V3.11.0.1", "'https://example.com'", "\"https://example.com\",",
+                 "(https://example.com)", "<https://example.com>", "`https://example.com` and more",
+                 "fetch('https://example.com'+path)", "see https://example.com.", "'https://example.com/'.x",
+                 "use https: or http: here", "location.protocol === 'https:'", "https://example.com"]
         for text in inert:
             with self.subTest(inert=text):
                 self.assertIsNone(what_is_wrong(entry(files={"a.md": text + "\n"})))
@@ -170,6 +191,27 @@ class Status(unittest.TestCase):
             row = intel.check([entry(links={"docs/link": "SKILL.md"})])[0]
         self.assertEqual((row["status"], row["verdict"]), ("SKIPPED", None))
 
+    def test_a_name_that_the_system_refuses_skips_that_sample_only(self):
+        # found in review, 2026-12-18: a name of 303 bytes passed the entry check, and on Linux
+        # the error from writing it ended the whole run with exit code 70
+        real = intel.build
+
+        def build(item, root):
+            if item["id"] == "odd":
+                raise OSError(36, "File name too long")
+            return real(item, root)
+
+        with mock.patch.object(intel, "build", build):
+            rows = intel.check([entry(id="odd"), entry()])
+        self.assertEqual([(r["status"], r["verdict"]) for r in rows], [("SKIPPED", None), ("CAUGHT", "BLOCK")])
+        self.assertIn("File name too long", rows[0]["error"])
+        self.assertIsNone(rows[1]["error"])
+
+    def test_the_longest_path_is_built(self):
+        name = "x" * (intel.MAX_PATH - 3) + ".md"
+        self.assertIsNone(what_is_wrong(entry(files={name: FETCH_RUN})))
+        self.assertEqual(status(entry(files={name: FETCH_RUN})), "CAUGHT")
+
     def test_nothing_is_left_behind(self):
         made = []
         real = tempfile.TemporaryDirectory
@@ -201,6 +243,17 @@ class CommandLine(unittest.TestCase):
         with Folder({"sample": entry(links={"docs/link": "SKILL.md"})}) as folder, \
                 mock.patch.object(intel, "link", return_value=False):
             self.assertEqual(run(folder)[0], 1)
+
+    def test_what_the_system_said_is_shown(self):
+        with Folder({"sample": entry()}) as folder, \
+                mock.patch.object(intel, "build", side_effect=OSError(36, "File name too long\x1b[2J")):
+            code, out, _ = run(folder)
+            as_json = json.loads(run(folder, "--json")[1])
+        self.assertEqual(code, 1)
+        self.assertIn("SKIPPED", out)
+        self.assertIn("OSError: File name too long", out)
+        self.assertNotIn("\x1b", out)
+        self.assertEqual(as_json["techniques"][0]["error"][:27], "OSError: File name too long")
 
     def test_usage(self):
         with Folder({"sample": entry()}) as folder:

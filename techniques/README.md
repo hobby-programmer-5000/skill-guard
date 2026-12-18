@@ -35,7 +35,11 @@ The file name is the id plus `.json`.
 
 `intel.py` refuses an entry (exit 64) that has other keys, a path that leaves the sample, more than 20 files or 64 KB, or an address that is not a reserved one. Reserved addresses are `.invalid`, `.example`, `.test` and `.localhost` names, `example.com`, `example.net`, `example.org`, the documentation ranges `192.0.2.0/24`, `198.51.100.0/24`, `203.0.113.0/24` and `2001:db8::/32`, and this computer itself.
 
-That check sees addresses with a scheme and bare IPv4 addresses. It does not see a host name written without a scheme, and it cannot tell whether an encoded string holds a working payload. A person reads every entry before it is committed.
+A path is at most 120 bytes as UTF-8, and no part of it is a name that Windows opens as a device (`con`, `nul`, `com1`, `conout$` and the like, whatever follows the first dot). A sample that the system still cannot build is reported as `SKIPPED` with what the system said, and the other samples are checked.
+
+The address check sees addresses with a scheme and bare IPv4 addresses. An address that programs read in different ways is refused as well: `https:` without `//` after it, a backslash in the host, and a host with no path that is followed by a quote and more text (`https://example.com''@other` is one word to a shell). So write an address with a path (`https://example.com/x`). A number of four parts is taken for an address: write a version as `v2.1.129.0`.
+
+The check does not see a host name written without a scheme or an address that the sample puts together when it runs, and it cannot tell whether an encoded string holds a working payload. A person reads every entry before it is committed.
 
 ## Writing a sample
 

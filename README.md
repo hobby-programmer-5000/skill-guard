@@ -127,7 +127,7 @@ Exit code for `check`: 0 no change, 1 changed or removed, 2 changed with a new `
 python -I intel.py [--json]
 ```
 
-Checks that the scanner catches the published techniques recorded in `techniques/`. Each entry holds an inert sample of one technique. The script builds each sample in a temporary folder, scans it and compares the verdict with the one the entry asks for: `CAUGHT`, `GAP` (a known gap), `LOST` (it was caught before), `FIXED` (marked as a gap, caught now) or `SKIPPED` (a link of the sample cannot be made on this account). Exit code: 0 everything is caught, 1 there is a `GAP`, `FIXED` or `SKIPPED`, 2 there is a `LOST`, 64 usage or an entry that is not valid, 70 the check itself failed. `techniques/README.md` has the format of an entry and the procedure for adding new ones.
+Checks that the scanner catches the published techniques recorded in `techniques/`. Each entry holds an inert sample of one technique. The script builds each sample in a temporary folder, scans it and compares the verdict with the one the entry asks for: `CAUGHT`, `GAP` (a known gap), `LOST` (it was caught before), `FIXED` (marked as a gap, caught now) or `SKIPPED` (the sample cannot be built on this system or account: a link that it needs, or a name that the system does not take). Exit code: 0 everything is caught, 1 there is a `GAP`, `FIXED` or `SKIPPED`, 2 there is a `LOST`, 64 usage or an entry that is not valid, 70 the check itself failed. `techniques/README.md` has the format of an entry and the procedure for adding new ones.
 
 ### Hooks
 
