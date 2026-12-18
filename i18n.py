@@ -271,4 +271,27 @@ STRINGS = {
     "w.accept_usage": {"en": "Give the ids to accept, or use --all.", "ko": "받아들일 id를 주거나 --all을 쓰세요."},
     "w.unknown_ids": {"en": "Unknown id: {ids}", "ko": "없는 id: {ids}"},
     "w.accepted": {"en": "Accepted: {n}", "ko": "받아들임: {n}개"},
+
+    # ---- intel ----
+    "in.bad_entry": {"en": "{file}: not a valid entry ({what})", "ko": "{file}: 올바른 항목이 아닙니다 ({what})"},
+    "in.none": {"en": "No technique entries in {path}.", "ko": "{path}에 기법 항목이 없습니다."},
+    "in.crash": {"en": "The check itself failed, so there is no result: {err}",
+                 "ko": "검사 자체가 실패해서 결과가 없습니다: {err}"},
+    "in.header": {"en": "status, technique, verdict / verdict asked for, rules that fired",
+                  "ko": "상태, 기법, 판정 / 요구한 판정, 걸린 규칙"},
+    "in.missing": {"en": "rules asked for that did not fire: {rules}", "ko": "요구했는데 걸리지 않은 규칙: {rules}"},
+    "in.summary": {
+        "en": "{caught} caught, {gap} known gaps, {lost} lost, {fixed} gap marks out of date, {skipped} not checked",
+        "ko": "잡음 {caught}, 알려진 빈틈 {gap}, 놓침 {lost}, 낡은 빈틈 표시 {fixed}, 검사 못 함 {skipped}"},
+    "in.lost": {
+        "en": "LOST: the rules caught this before and do not now. Compare the rules with the version before.",
+        "ko": "LOST: 전에는 잡던 기법을 지금은 잡지 못합니다. 규칙을 이전 버전과 비교하세요."},
+    "in.fixed": {"en": "FIXED: the rules catch this now. Remove \"gap\" from the entry.",
+                 "ko": "FIXED: 이제 규칙이 잡습니다. 항목에서 \"gap\"을 지우세요."},
+    "in.unbuilt": {"en": "the sample could not be built here: {err}", "ko": "여기서는 표본을 만들 수 없습니다: {err}"},
+    "in.skipped": {
+        "en": "SKIPPED: the sample could not be built on this system or account (a link that it needs, "
+              "or a name that the system does not take), so the technique was not checked.",
+        "ko": "SKIPPED: 이 시스템이나 계정에서는 표본을 만들 수 없어서(표본에 필요한 링크, 또는 시스템이 받지 않는 이름) "
+              "그 기법은 검사하지 못했습니다."},
 }

@@ -28,13 +28,14 @@ Skills, plugins and MCP servers written by other people run inside a coding agen
 
 ## What it does
 
-Three scripts and one file of output strings, Python standard library only.
+Four scripts and one file of output strings, Python standard library only.
 
 | Script | Job |
 |---|---|
 | `skill_guard.py` | Scans one folder. Reads files only. |
 | `remote_scan.py` | Fetches what a remote install would download (git only), scans it and keeps the scanned copy so the install can use that exact copy. |
 | `watch.py` | Records installed skills, plugins, marketplace entries, MCP server config, security-related settings and hook scripts as a baseline, then reports what changed and rescans it. |
+| `intel.py` | Builds an inert sample of each published attack technique recorded in `techniques/` and reports which ones the scanner catches. |
 
 ### Rules
 
@@ -44,7 +45,7 @@ Three scripts and one file of output strings, Python standard library only.
 |---|---|---|
 | BLOCK | `DL-EXEC` | Fetched content is run at once: `curl … \| sh`, `irm … \| iex`, `bash <(curl …)`, `sh -c "$(curl …)"`, download to a file and run that file on the same line. The interpreter after the pipe may be written with a path or behind a word that only starts it (`| /bin/sh`, `| /usr/bin/env bash`, `| sudo -u root sh`). A command inside a JSON or script string is also read with its escapes undone (`sh -c \"$(curl …)\"` in a `hooks.json`, `c\u0075rl`). Lines joined with `\`, a cmd `^` or a PowerShell backtick are read as one command. |
 | BLOCK | `DECODE-EXEC` | Encoded content is decoded and run: `base64 -d \| sh`, `exec(base64.b64decode(…))`, `powershell -enc …` (any short form of `-EncodedCommand`, with or without quotes around the value, also with the en dash, em dash or horizontal bar that PowerShell takes for the dash). |
-| BLOCK | `AUTO-APPROVE` | Permission prompts are turned off: `--dangerously-skip-permissions`, `--permission-mode bypassPermissions`, `--yolo`, auto-approve settings. |
+| BLOCK | `AUTO-APPROVE` | Permission prompts are turned off: `--dangerously-skip-permissions`, `--permission-mode bypassPermissions`, `--yolo`, auto-approve settings, a settings file that approves the MCP servers of its own project (`enableAllProjectMcpServers`, or `enabledMcpjsonServers` with a list that is not empty). The settings `defaultMode`, `enableAllProjectMcpServers` and `enabledMcpjsonServers` are also found when the key, the colon and the value are on two or three lines. |
 | BLOCK | `INVISIBLE-UNICODE` | Zero-width, bidirectional control, direction-mark (U+200E, U+200F, U+061C), tag and supplementary variation-selector characters. A joiner is allowed only inside emoji and scripts that need it (Arabic, Indic), or between one letter of such a script and a blank (a table of letter forms). A zero-width character alone between quotes (`SOFT_HYPHEN = "…"`, code that names the character it handles) is WARN, not BLOCK, for at most two on a line that do not share a quote; a bidirectional control, a direction mark or a tag character there stays BLOCK. File and folder names are checked as well as text, with no such exception. |
 | BLOCK | `PASTE-URL` | Content fetched from paste or temporary file sites. |
 | BLOCK | `PW-ARCHIVE` | A password-protected archive is unpacked. |
@@ -77,10 +78,12 @@ Read these before trusting a result.
 - `package-lock.json` (lock file versions 1 to 3) is checked only for packages that resolve outside the npm registry. The line rules do not run on it (they do on another spelling such as `Package-Lock.json`).
 - Bundled dependency folders are not read line by line. In `node_modules` the manifest of every package, also of one nested inside another package, is checked for install scripts; `venv`, `.venv` and `site-packages` are only counted. Links and junctions inside them are not followed. Folders named `.git` or `__pycache__` are skipped.
 - `AUTO-RUN` looks for files named `hooks.json` and `.mcp.json`. Hooks or MCP servers declared inside `plugin.json` or in frontmatter are not flagged as `AUTO-RUN` (the line rules still read those files).
+- `AUTO-APPROVE` reads a setting as a settings file writes it (`"key": value`). Code that puts the setting there is not flagged: `cfg["enabledMcpjsonServers"] = ["x"]` in a script, or `jq '.enabledMcpjsonServers += ["x"]'`. A list that opens on the line of the key and closes on the next line with nothing in it is flagged. More than 100 spaces around the colon are not followed.
 - `RAW-IP-URL` matches dotted IPv4 addresses only, not IPv6, decimal or `user@host` forms.
 - `HIDDEN-COMMENT` reads HTML comments only. Other Markdown that is not rendered (`<?x … ?>`, `[//]: # (…)`) is not flagged.
 - NTFS alternate data streams (`notes.md:run.sh`) are not scanned.
 - `watch.py` does not look inside folders named `.git`, `__pycache__` or `.trash`, and ignores the `.in_use/<pid>` marker files that Claude Code writes.
+- **`intel.py` knows only the techniques that have an entry**, and `CAUGHT` is about the sample in the entry: the same technique written another way may pass.
 - Nothing is executed, so behavior that only shows at run time is out of scope. This includes the tool descriptions an MCP server returns while running.
 - `remote_scan.py` fetches git sources only. `npm`, archive, direct-download and `command` sources are reported as `UNSCANNED` and are not fetched.
 - A zip made on a Mac holds a `._name` file next to each file. Those are binary and are reported as `NUL-BYTE` or `BINARY`, one finding each.
@@ -120,6 +123,12 @@ python -I watch.py list
 
 Exit code for `check`: 0 no change, 1 changed or removed, 2 changed with a new `BLOCK` finding, a new install-time command or a scan that failed. The baseline is stored in `~/.skill-guard/baseline.json`. For MCP servers and settings it stores one hash per field, never the values. After a rule change, run `baseline --force` so that stored findings match the new rules.
 
+```
+python -I intel.py [--json]
+```
+
+Checks that the scanner catches the published techniques recorded in `techniques/`. Each entry holds an inert sample of one technique. The script builds each sample in a temporary folder, scans it and compares the verdict with the one the entry asks for: `CAUGHT`, `GAP` (a known gap), `LOST` (it was caught before), `FIXED` (marked as a gap, caught now) or `SKIPPED` (the sample cannot be built on this system or account: a link that it needs, or a name that the system does not take). Exit code: 0 everything is caught, 1 there is a `GAP`, `FIXED` or `SKIPPED`, 2 there is a `LOST`, 64 usage or an entry that is not valid, 70 the check itself failed. `techniques/README.md` has the format of an entry and the procedure for adding new ones.
+
 ### Hooks
 
 I call these scripts from Claude Code hooks: a `PreToolUse` hook that scans a local folder when the agent tries to copy, move or link it into an agent folder, and `watch.py check --hook` at session start (always exit 0; if the check itself fails it says so in a message). The hook always asks the user and never decides on its own. The hook script is part of my own setup and is not in this repository.
@@ -130,7 +139,7 @@ I call these scripts from Claude Code hooks: a `PreToolUse` hook that scans a lo
 build.bat
 ```
 
-On Linux or macOS: `python3 -m unittest test_skill_guard test_remote_scan test_watch test_i18n`.
+On Linux or macOS: `python3 -m unittest test_skill_guard test_remote_scan test_watch test_i18n test_intel`.
 
 `build.bat` runs the unit tests, then checks that the three sample skills under `fixtures/` come out as `PASS`, `WARN` and `BLOCK`. The fixtures hold inert strings only (reserved addresses and `.invalid` names), and the fixture script is all comments. `fixtures/block-formatter` is written to look like a hostile skill: do not install it.
 
@@ -140,6 +149,8 @@ On Linux or macOS: `python3 -m unittest test_skill_guard test_remote_scan test_w
 skill_guard.py        scanner (reads only)
 remote_scan.py        git fetch + scan, the only file that touches the network
 watch.py              baseline and change detection
+intel.py              checks the scanner against the techniques in techniques/
+techniques/           one inert sample per published attack technique (data, not skills)
 i18n.py               output strings (en, ko)
 test_*.py             unit tests
 fixtures/             three sample skills with inert content

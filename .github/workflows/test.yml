@@ -27,7 +27,7 @@ jobs:
         with:
           python-version: ${{ matrix.python }}
       - name: Unit tests
-        run: python -m unittest -v test_skill_guard test_remote_scan test_watch test_i18n  # -v: which tests were skipped here, and why
+        run: python -m unittest -v test_skill_guard test_remote_scan test_watch test_i18n test_intel  # -v: which tests were skipped here, and why
       - name: Smoke check on the fixtures
         shell: bash
         run: |

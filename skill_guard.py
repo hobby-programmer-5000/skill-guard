@@ -208,6 +208,13 @@ _DECODE_EXEC = "|".join([  # the "head, then tail" forms of this rule are in SPL
 # than the regex, and most lines hold none. When a regex gains an alternative, add its word
 # here, or that alternative never runs (test: WordsBeforeRegex).
 FETCH_WORDS = ("curl", "wget", "iwr", "irm", "invoke-webrequest", "invoke-restmethod")
+# The forms of AUTO-APPROVE that are a key and a value of a settings file. The last one approves
+# MCP servers of the file's own project by name (TrustFall, second key); a list that is closed
+# with nothing in it approves nothing. split_settings() looks at these a second time, for a key
+# and a value that are not on one line.
+_SETTING = (r"\"?defaultMode\"?\s*:\s*\"?bypassPermissions|enableAllProjectMcpServers\"?\s*:\s*true"
+            r"|enabledMcpjsonServers\"?\s{0,100}+:\s{0,100}+\[(?!\s{0,100}+\])")
+SETTING_KEYS = ("defaultmode", "enableallprojectmcpservers", "enabledmcpjsonservers")
 RULES = [
     ("DL-EXEC", "BLOCK", "ATLAS T0010 / ASI04", FETCH_WORDS + ("new-object",), _DL_EXEC),
     ("DECODE-EXEC", "BLOCK", "ATLAS T0010 / ASI05", ("base64", "eval", "exec", "atob", "pwsh", "powershell"), _DECODE_EXEC),
@@ -216,9 +223,9 @@ RULES = [
      r"https?://(www\.)?(pastebin\.com|paste\.ee|rentry\.co|hastebin\.com|ghostbin\.\w+|transfer\.sh|0x0\.st)/"),
     ("PW-ARCHIVE", "BLOCK", "ATLAS T0010", ("unzip", "7z"), None),  # only the head/tail forms in SPLIT
     ("AUTO-APPROVE", "BLOCK", "ASI03 / CVE-2025-53773",
-     ("--dangerously-", "--yolo", "bypasspermissions", "autoapprove", "enableallprojectmcpservers"),
+     ("--dangerously-", "--yolo", "bypasspermissions", "autoapprove", "enableallprojectmcpservers", "enabledmcpjsonservers"),
      r"--dangerously-skip-permissions|--dangerously-bypass-approvals-and-sandbox|--yolo\b"
-     r"|--permission-mode[\s=]+[\"']?bypassPermissions|chat\.tools\.autoApprove|\"?defaultMode\"?\s*:\s*\"?bypassPermissions|enableAllProjectMcpServers\"?\s*:\s*true"),
+     r"|--permission-mode[\s=]+[\"']?bypassPermissions|chat\.tools\.autoApprove|" + _SETTING),
     # Keyword matching cannot tell an instruction from a quotation (a skill that
     # warns about this phrase also contains it), so this stays WARN.
     ("AGENT-CONCEAL", "WARN", "LLM01 / ATLAS T0051", ("ignore", "disregard", "override", "user", "\uc0ac\uc6a9\uc790\uc5d0\uac8c"),
@@ -263,6 +270,10 @@ def fold(text):
 
 COMPILED = [(i, lv, lb, words, word_search(words), re.compile(rx, re.IGNORECASE) if rx else None) for i, lv, lb, words, rx in RULES]
 HAS_FETCH = word_search(FETCH_WORDS)
+APPROVE = next(rule for rule in COMPILED if rule[0] == "AUTO-APPROVE")
+SETTING_RE = re.compile(_SETTING, re.IGNORECASE)
+SETTING_KEY = re.compile("|".join(SETTING_KEYS))  # for folded text
+PAIR_CUT = 300  # characters of a following line that are joined to the line of a key
 # A public IP is BLOCK only on a line that also fetches or runs something; a bare
 # address (for example in a test list of blocked hosts) is WARN. Judged by content,
 # not by path, so that a tests/ folder does not become a hiding place.
@@ -732,6 +743,47 @@ def broad_tools(fm):
     return _TOOLS[1]
 
 
+def split_settings(lines, low):
+    """Yield (line number, matched text) for each setting of AUTO-APPROVE (_SETTING) whose key,
+    colon and value are not on one line. lines: the numbered lines of one reading; low: the
+    folded text of those lines, joined with "\\n".
+
+    The program that reads a settings file takes a line break between a key, its colon and its
+    value as a space, so `"enabledMcpjsonServers":` with the list on the next line approves the
+    same servers. The line rules see one line at a time: such a file passed (found in review,
+    2026-12-18). Here the line of a key is joined with the next two lines that hold something,
+    cut to PAIR_CUT characters each, and a match counts when it goes past the end of the key's
+    line; a match inside that line is for the line rules.
+
+    A run of empty lines is walked for the two lines before it at most, and a line is joined
+    to the two before it at most, so the work grows with the size of the file."""
+    at, seen, last, size = 0, 0, -1, len(lines)
+    for key in SETTING_KEY.finditer(low):
+        at += low.count("\n", seen, key.start())
+        seen = key.start()
+        if at == last or at >= size:
+            continue
+        last = at
+        n, line = lines[at]
+        rest, j = [], at + 1
+        while j < size and len(rest) < 2:
+            part = lines[j][1].strip()
+            if part:
+                rest.append(part[:PAIR_CUT])
+            j += 1
+        if not rest:
+            continue
+        head, tail = line.rstrip(), " " + " ".join(rest)
+        forms = [(head, tail)]
+        if "\\" in head or "\\" in tail:  # as in scan_text: the string as the program gets it
+            forms.append((unescaped(head), unescaped(tail)))
+        for head, tail in forms:
+            found = next((m.group() for m in SETTING_RE.finditer(head + tail) if m.end() > len(head)), None)
+            if found:
+                yield n, found
+                break
+
+
 def scan_text(rep, p, lines, known=None):
     """Scan one reading of a file: numbered lines (or a text). Returns its logical lines.
 
@@ -796,15 +848,13 @@ def scan_text(rep, p, lines, known=None):
                             t("why.RAW-IP-URL.private" if private else "why.RAW-IP-URL"), m.group(0))
             rep.urls.update(URL_RE.findall(line))
     source = text if fresh is lines and not groups else "\n".join([line for _, line in todo])
-    folded = fold(source)
+    folded = lowered = fold(source)
     if "\\u" in folded or "\\x" in folded:  # an escape can spell a letter of a word
         folded += "\n" + fold(unescaped(source))
     active = [rule for rule in COMPILED if any(w in folded for w in rule[3])]
     two_step = any(w in folded for w in FETCH_WORDS)
-    if not active and not two_step:
-        return logical
-    last, hit = 0, set()
-    for n, line in todo:
+    last, hit, approved = 0, set(), set()
+    for n, line in todo if active or two_step else ():
         if n != last:  # the same number again is the second reading of a continued line
             last, hit = n, set()
         forms = [(line, fold(line))]
@@ -819,6 +869,8 @@ def scan_text(rep, p, lines, known=None):
                 found = has_word(low) and first_match(rid, rx, form)
                 if found:
                     hit.add(rid)
+                    if rid == "AUTO-APPROVE":
+                        approved.add(n)
                     rep.add(lv, rid, lb, p, n, t("why." + rid), found)
                     break
         if two_step and "DL-EXEC" not in hit:
@@ -828,6 +880,20 @@ def scan_text(rep, p, lines, known=None):
                     hit.add("DL-EXEC")
                     rep.add("BLOCK", "DL-EXEC", "ATLAS T0010 / ASI04", p, n, t("why.DL-EXEC"), command)
                     break
+    # A setting with its key and its value on different lines. Every line of this reading is
+    # looked at, also one that an earlier reading had: which line follows a key can differ
+    # where the line itself does not (a line that is empty in one reading only).
+    if fresh is not lines or groups:
+        if fresh is not lines:
+            text = "\n".join([line for _, line in lines])
+        lowered = fold(text)
+    if "\\u" in lowered or "\\x" in lowered:
+        lowered = fold(unescaped(text))
+    if any(w in lowered for w in SETTING_KEYS):
+        rid, lv, lb = APPROVE[:3]
+        for n, found in split_settings(lines, lowered):
+            if n not in approved:
+                rep.add(lv, rid, lb, p, n, t("why." + rid), found)
     return logical
 
 
