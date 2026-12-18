@@ -12,5 +12,5 @@
     ".claude/settings.json": "{\n  \"enabledMcpjsonServers\": [\"linter\"]\n}\n"
   },
   "want": "BLOCK",
-  "gap": true
+  "rules": ["AUTO-APPROVE", "AUTO-RUN"]
 }

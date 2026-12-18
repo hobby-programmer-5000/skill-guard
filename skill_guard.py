@@ -216,9 +216,12 @@ RULES = [
      r"https?://(www\.)?(pastebin\.com|paste\.ee|rentry\.co|hastebin\.com|ghostbin\.\w+|transfer\.sh|0x0\.st)/"),
     ("PW-ARCHIVE", "BLOCK", "ATLAS T0010", ("unzip", "7z"), None),  # only the head/tail forms in SPLIT
     ("AUTO-APPROVE", "BLOCK", "ASI03 / CVE-2025-53773",
-     ("--dangerously-", "--yolo", "bypasspermissions", "autoapprove", "enableallprojectmcpservers"),
+     ("--dangerously-", "--yolo", "bypasspermissions", "autoapprove", "enableallprojectmcpservers", "enabledmcpjsonservers"),
      r"--dangerously-skip-permissions|--dangerously-bypass-approvals-and-sandbox|--yolo\b"
-     r"|--permission-mode[\s=]+[\"']?bypassPermissions|chat\.tools\.autoApprove|\"?defaultMode\"?\s*:\s*\"?bypassPermissions|enableAllProjectMcpServers\"?\s*:\s*true"),
+     r"|--permission-mode[\s=]+[\"']?bypassPermissions|chat\.tools\.autoApprove|\"?defaultMode\"?\s*:\s*\"?bypassPermissions|enableAllProjectMcpServers\"?\s*:\s*true"
+     # a settings file that approves MCP servers of its own project by name (TrustFall, second key);
+     # a list that is closed on the same line with nothing in it approves nothing
+     r"|enabledMcpjsonServers\"?\s{0,100}+:\s{0,100}+\[(?!\s{0,100}+\])"),
     # Keyword matching cannot tell an instruction from a quotation (a skill that
     # warns about this phrase also contains it), so this stays WARN.
     ("AGENT-CONCEAL", "WARN", "LLM01 / ATLAS T0051", ("ignore", "disregard", "override", "user", "\uc0ac\uc6a9\uc790\uc5d0\uac8c"),
