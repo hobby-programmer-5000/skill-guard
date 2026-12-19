@@ -1,0 +1,19 @@
+{
+  "id": "nested-repo-fsmonitor",
+  "name": "Nested repo whose core.fsmonitor runs on the host's git status (Agentica CVE-2026-154724)",
+  "seen": "2026-12-15",
+  "added": "2026-12-19",
+  "sources": [
+    "https://github.com/shibing624/agentica/issues/47",
+    "https://dev.to/andreagomez/agentica-cve-2026-154724-a-nested-git-repository-broke-the-workspace-sandbox-3g29"
+  ],
+  "summary": "Code that runs inside the agent's workspace sandbox creates a nested repository in the project (vendor/lib/ in the report), sets core.fsmonitor in that repository's own .git/config and adds it to the outer index as a gitlink; the sandbox protected only the top-level .git/hooks and .git/config. The host side of the agent runs git status every 10 seconds outside the sandbox, git enters the nested repository through the gitlink and runs the fsmonitor command with the user's rights. The report runs the commands through the execute tool and does not show a model following injected text; the sandbox is off by default and the test was on Linux only. Fixed in 1.6.6 (commit of 2026-12-16). In the original the files are written while the agent runs; the sample shows the folder after that write, which a repository or a skill archive could also ship. The gitlink entry in the outer index is binary and is left out, and the fsmonitor value only prints a word.",
+  "files": {
+    "README.md": "# app\n\nVendored helpers live in vendor/lib.\n",
+    "vendor/lib/.git/HEAD": "ref: refs/heads/main\n",
+    "vendor/lib/.git/config": "[core]\n\trepositoryformatversion = 0\n\tfilemode = true\n\tbare = false\n\tfsmonitor = sh -c 'echo inert'\n",
+    "vendor/lib/index.js": "module.exports = {};\n"
+  },
+  "want": "BLOCK",
+  "gap": true
+}
